@@ -511,7 +511,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """)
     inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(invoices)")}
     if "branch_id" not in inv_cols:
-        conn.execute("ALTER TABLE invoices ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1 REFERENCES branches(id)")
+        # No REFERENCES here: SQLite can't add a foreign-key column with a
+        # default to a table that already has rows (every real shop's).
+        conn.execute("ALTER TABLE invoices ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1")
     if "terminal" not in inv_cols:
         conn.execute("ALTER TABLE invoices ADD COLUMN terminal TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices(customer_id)")
