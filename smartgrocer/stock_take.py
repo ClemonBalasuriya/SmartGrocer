@@ -33,6 +33,7 @@ import sqlite3
 from datetime import datetime
 
 from . import audit
+from . import ledger
 from . import pos as pos_module
 
 
@@ -102,12 +103,13 @@ def finish_session(
             if variance == 0:
                 continue
             if variance < 0:
-                _deduct_shrinkage(conn, line["product_id"], -variance)
+                _deduct_shrinkage(conn, line["product_id"], -variance, ref=f"stock_take#{stock_take_id}")
             else:
                 pos_module.receive_stock(
                     conn, product_id=line["product_id"], qty=variance,
                     cost_price=line["unit_cost"],
                     batch_no=f"STOCKTAKE-ADJ-{datetime.now().date().isoformat()}",
+                    reason="count",
                 )
             applied_count += 1
 
@@ -136,7 +138,8 @@ def finish_session(
     }
 
 
-def _deduct_shrinkage(conn: sqlite3.Connection, product_id: int, shortfall_qty: float) -> None:
+def _deduct_shrinkage(conn: sqlite3.Connection, product_id: int, shortfall_qty: float,
+                     ref: str | None = None, reason: str = "count") -> None:
     """Removes shortfall_qty units of this product from stock_batches, same
     oldest/soonest-to-expire-first order pos.create_invoice draws a sale
     from - a stock-take shortfall is treated exactly like an unlogged sale
@@ -157,7 +160,8 @@ def _deduct_shrinkage(conn: sqlite3.Connection, product_id: int, shortfall_qty: 
         if take <= 0:
             continue
         conn.execute(
-            "UPDATE stock_batches SET qty_remaining=qty_remaining-? WHERE id=?", (take, b["id"])
+            "UPDATE stock_batches SET qty_remaining=ROUND(qty_remaining-?, 3)" + ledger.label_sql() + " WHERE id=?",
+            (take, *ledger.label_params(reason, ref), b["id"]),
         )
         left -= take
 

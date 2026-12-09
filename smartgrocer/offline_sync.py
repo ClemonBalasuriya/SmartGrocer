@@ -550,6 +550,10 @@ class OfflineConnection:
                     f"INSERT INTO invoices ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                     [latest[c] for c in cols],
                 )
+            # The Main Till keeps the real stock ledger; the mirror's own
+            # triggers just logged this refresh's delete/re-insert, which
+            # means nothing - clear it so the mirror file doesn't grow.
+            mconn.execute("DELETE FROM stock_movements")
             mconn.commit()
         finally:
             mconn.execute("PRAGMA foreign_keys = ON")

@@ -3115,11 +3115,19 @@ class POSScreen(BaseScreen):
             if qty <= 0 or qty > item["returnable_qty"] + 1e-6:
                 messagebox.showerror("Invalid quantity", f"Max returnable is {item['returnable_qty']:.2f}.")
                 return
-            refund = pos.return_items(
-                self.conn, state["invoice_id"], [(item["product_id"], item["batch_id"], qty)],
-                reason=reason_var.get().strip(),
-            )
-            messagebox.showinfo("Returned", f"Refunded LKR {refund:,.2f}")
+            try:
+                refund = pos.return_items(
+                    self.conn, state["invoice_id"], [(item["product_id"], item["batch_id"], qty)],
+                    reason=reason_var.get().strip(), staff_id=self.app.current_staff_id,
+                )
+            except ValueError as e:
+                messagebox.showerror("Can't process this return", str(e))
+                return
+            note = self.conn.execute(
+                "SELECT note_no FROM credit_notes WHERE invoice_id=? ORDER BY id DESC LIMIT 1", (state["invoice_id"],)
+            ).fetchone()
+            messagebox.showinfo("Returned", f"Refunded LKR {refund:,.2f}"
+                                + (f" - credit note {note['note_no']}" if note else ""))
             load()
 
         styled_button(dialog, "Process Return", do_return, kind="danger").pack(pady=14)
@@ -3233,7 +3241,8 @@ class POSScreen(BaseScreen):
                 "any credit charge it made is undone. This cannot be undone. Continue?",
             ):
                 return
-            pos.void_invoice(self.conn, state["invoice_id"])
+            pos.void_invoice(self.conn, state["invoice_id"], staff_id=self.app.current_staff_id,
+                             reason=reason_var.get().strip())
             audit.record(
                 self.conn, actor_staff_id=self.app.current_staff_id, action="invoice.void",
                 details=f"{state['invoice_no']} - {reason_var.get().strip()}",

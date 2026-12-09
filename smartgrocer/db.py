@@ -112,6 +112,46 @@ CREATE TABLE IF NOT EXISTS login_events (
 );
 CREATE INDEX IF NOT EXISTS idx_loginevents_staff ON login_events(staff_id, at);
 
+-- Stock ledger (Phase 4): one row per change to a batch's quantity,
+-- written by triggers (see ledger.py). Never updated or deleted.
+CREATE TABLE IF NOT EXISTS stock_movements (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    batch_id    INTEGER,
+    qty_change  REAL NOT NULL,
+    reason      TEXT NOT NULL,
+    ref         TEXT,
+    at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_movements_product ON stock_movements(product_id, at);
+CREATE INDEX IF NOT EXISTS idx_movements_batch ON stock_movements(batch_id);
+CREATE INDEX IF NOT EXISTS idx_movements_at ON stock_movements(at);
+
+-- A void is its own record (who, when, why) - the original invoice keeps
+-- every figure it had; only its `voided` flag marks it reversed.
+CREATE TABLE IF NOT EXISTS invoice_voids (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_id  INTEGER NOT NULL UNIQUE REFERENCES invoices(id),
+    uuid        TEXT NOT NULL UNIQUE,
+    voided_at   TEXT NOT NULL,
+    staff_id    INTEGER REFERENCES staff(id),
+    reason      TEXT
+);
+
+-- One credit note per customer return (pos.return_items); its lines are
+-- the `returns` rows carrying its id.
+CREATE TABLE IF NOT EXISTS credit_notes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_no      TEXT UNIQUE NOT NULL,
+    uuid         TEXT UNIQUE NOT NULL,
+    invoice_id   INTEGER NOT NULL REFERENCES invoices(id),
+    issued_at    TEXT NOT NULL,
+    staff_id     INTEGER REFERENCES staff(id),
+    amount       REAL NOT NULL,
+    reason       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_creditnotes_invoice ON credit_notes(invoice_id);
+
 -- Which numbered schema upgrades this database has had (see _migrate).
 CREATE TABLE IF NOT EXISTS schema_version (
     version     INTEGER PRIMARY KEY,
@@ -421,6 +461,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # receipt, when the Main Till had to give the sale a different number.
         conn.execute("ALTER TABLE invoices ADD COLUMN origin_ref TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_uuid ON invoices(uuid)")
+    # Phase 4 - stock ledger. Label columns on stock_batches, triggers that
+    # write stock_movements, and a one-time opening balance per batch so the
+    # ledger explains today's stock from the moment it is switched on.
+    batch_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stock_batches)")}
+    for col in ("change_reason", "change_ref", "change_token"):
+        if col not in batch_cols:
+            conn.execute(f"ALTER TABLE stock_batches ADD COLUMN {col} TEXT")
+    ret_cols = {r["name"] for r in conn.execute("PRAGMA table_info(returns)")}
+    if "credit_note_id" not in ret_cols:
+        conn.execute("ALTER TABLE returns ADD COLUMN credit_note_id INTEGER REFERENCES credit_notes(id)")
+    from . import ledger  # local import: ledger has no db dependency, this keeps db.py importable first
+    ledger_was_empty = conn.execute("SELECT 1 FROM stock_movements LIMIT 1").fetchone() is None
+    if ledger_was_empty:
+        conn.execute(
+            """INSERT INTO stock_movements (product_id, batch_id, qty_change, reason, ref, at)
+               SELECT product_id, id, ROUND(qty_remaining, 3), 'opening', batch_no,
+                      strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')
+               FROM stock_batches WHERE qty_remaining <> 0"""
+        )
+    conn.executescript(ledger.TRIGGERS_SQL)
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version

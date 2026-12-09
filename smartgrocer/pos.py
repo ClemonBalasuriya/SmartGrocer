@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import customers as customers_module
+from . import ledger
 from . import money as m
 from . import netclient
 from . import suppliers as suppliers_module
@@ -332,7 +333,8 @@ def deactivate_product(conn: sqlite3.Connection, product_id: int) -> None:
     if product is None:
         raise ValueError("Product not found")
     conn.execute("UPDATE products SET active=0 WHERE id=?", (product_id,))
-    conn.execute("UPDATE stock_batches SET qty_remaining=0 WHERE product_id=?", (product_id,))
+    conn.execute("UPDATE stock_batches SET qty_remaining=0" + ledger.label_sql() + " WHERE product_id=? AND qty_remaining<>0",
+                 (*ledger.label_params("deactivate", product["code"]), product_id))
     conn.commit()
 
 
@@ -361,6 +363,7 @@ def receive_stock(
     payment_method: str = "cash",
     cheque_number: str = "",
     cheque_date: str | None = None,
+    reason: str = "receive",
 ) -> int:
     """Add stock for a product that ALREADY exists in the catalog (a
     restock / GRN) - as opposed to add_product, which creates the catalog
@@ -399,9 +402,10 @@ def receive_stock(
     payment_status = "credit" if payment_method == "credit" else "paid"
     cur = conn.execute(
         """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
-           received_date,expiry_date,cost_price,supplier_id,payment_status) VALUES (?,?,?,?,?,?,?,?,?)""",
+           received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (product_id, batch_no, qty, qty, datetime.now().date().isoformat(), expiry_date, cost_price,
-         supplier_id, payment_status),
+         supplier_id, payment_status, reason, batch_no),
     )
     batch_id = cur.lastrowid
     if supplier_id is not None and payment_method != "cash":
@@ -652,9 +656,9 @@ def create_invoice(
                 if batch_id is None:
                     continue
                 cur = conn.execute(
-                    """UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining - ?, 3)
-                       WHERE id=? AND qty_remaining + ? >= ?""",
-                    (take, batch_id, m.QTY_EPSILON, take),
+                    """UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining - ?, 3)""" + ledger.label_sql()
+                    + """ WHERE id=? AND qty_remaining + ? >= ?""",
+                    (take, *ledger.label_params("sale", txn_uuid), batch_id, m.QTY_EPSILON, take),
                 )
                 if cur.rowcount == 0:
                     name = next(p["name_en"] for p, _, _ in plan if p["id"] == product_id)
@@ -691,10 +695,15 @@ def create_invoice(
     )
 
 
-def void_invoice(conn: sqlite3.Connection, invoice_id: int) -> None:
+def void_invoice(conn: sqlite3.Connection, invoice_id: int, staff_id: int | None = None, reason: str = "") -> None:
     """Reverse an invoice: restore stock to the batches it was drawn from,
     reverse any credit-account charge it created, and mark it voided.
-    All-or-nothing: rolled back on any error."""
+    All-or-nothing: rolled back on any error.
+
+    The invoice's own figures are never changed - an `invoice_voids` row
+    records who voided it, when and why, and every stock movement it
+    causes is labelled 'void' in the ledger."""
+    void_uuid = uuid.uuid4().hex
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
     if inv is None or inv["voided"]:
         return
@@ -715,8 +724,9 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: int) -> None:
             restore = m.qty(it["qty"] - back)
             if restore > 0:
                 conn.execute(
-                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3) WHERE id=?",
-                    (restore, it["batch_id"]),
+                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3)" + ledger.label_sql()
+                    + " WHERE id=?",
+                    (restore, *ledger.label_params("void", inv["invoice_no"]), it["batch_id"]),
                 )
         credit_charged = m.money(inv["net_total"] - inv["cash_paid"])
         if inv["customer_id"] is not None and credit_charged > 0:
@@ -725,6 +735,10 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: int) -> None:
                 (credit_charged, inv["customer_id"]),
             )
         conn.execute("UPDATE invoices SET voided=1 WHERE id=?", (invoice_id,))
+        conn.execute(
+            "INSERT INTO invoice_voids (invoice_id, uuid, voided_at, staff_id, reason) VALUES (?,?,?,?,?)",
+            (invoice_id, void_uuid, datetime.now().isoformat(timespec="seconds"), staff_id, reason or None),
+        )
         conn.commit()
     except BaseException:
         _safe_rollback(conn)
@@ -775,8 +789,15 @@ def returnable_items(conn: sqlite3.Connection, invoice_id: int) -> list[dict]:
     return result
 
 
+def _next_credit_note_no(conn) -> str:
+    row = conn.execute("SELECT note_no FROM credit_notes ORDER BY id DESC LIMIT 1").fetchone()
+    n = int(row["note_no"].replace("CN", "")) + 1 if row else 1
+    return f"CN{n:07d}"
+
+
 def return_items(
-    conn: sqlite3.Connection, invoice_id: int, lines: list[tuple[int, int | None, float]], reason: str = ""
+    conn: sqlite3.Connection, invoice_id: int, lines: list[tuple[int, int | None, float]], reason: str = "",
+    staff_id: int | None = None,
 ) -> float:
     """Return some quantity of one or more lines from an invoice: restocks
     the batch it came from (if any) and logs the refund value. `lines` is a
@@ -798,6 +819,13 @@ def return_items(
     refunds = []
     now = datetime.now().isoformat(timespec="seconds")
     try:
+        # One credit note per return; its amount is filled in once the lines are priced.
+        note_no = _next_credit_note_no(conn)
+        note_cur = conn.execute(
+            "INSERT INTO credit_notes (note_no, uuid, invoice_id, issued_at, staff_id, amount, reason) VALUES (?,?,?,?,?,0,?)",
+            (note_no, uuid.uuid4().hex, invoice_id, now, staff_id, reason or None),
+        )
+        credit_note_id = note_cur.lastrowid
         for product_id, batch_id, qty in lines:
             qty = m.qty(qty)
             if qty <= 0:
@@ -818,14 +846,19 @@ def return_items(
             refunds.append(refund)
             if batch_id is not None:
                 conn.execute(
-                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3) WHERE id=?", (qty, batch_id)
+                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3)" + ledger.label_sql()
+                    + " WHERE id=?",
+                    (qty, *ledger.label_params("return", note_no), batch_id),
                 )
             conn.execute(
-                """INSERT INTO returns (invoice_id, product_id, batch_id, qty, refund_amount, returned_at, reason)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (invoice_id, product_id, batch_id, qty, refund, now, reason),
+                """INSERT INTO returns (invoice_id, product_id, batch_id, qty, refund_amount, returned_at, reason,
+                   credit_note_id) VALUES (?,?,?,?,?,?,?,?)""",
+                (invoice_id, product_id, batch_id, qty, refund, now, reason, credit_note_id),
             )
         total_refund = m.total(refunds)
+        if not refunds:
+            raise ValueError("Nothing to return - choose at least one item and a quantity above zero.")
+        conn.execute("UPDATE credit_notes SET amount=? WHERE id=?", (total_refund, credit_note_id))
         # If the original sale had a credit portion, reduce the customer's
         # outstanding balance by the refunded amount rather than handing back cash.
         if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):
