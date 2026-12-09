@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.png binary
-*.csv text eol=lf
+*.db binary
+# Data files are kept byte-for-byte as exported (real_catalog.csv uses CRLF).
+*.csv -text

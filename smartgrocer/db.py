@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import sys
 import sqlite3
+import uuid
 from pathlib import Path
 
 if getattr(sys, "frozen", False):
@@ -385,6 +386,19 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # explicitly marked 'cheque' or 'not paid yet' (see
         # pos.receive_stock) sets anything else.
         conn.execute("ALTER TABLE stock_batches ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'paid'")
+    if "uuid" not in inv_cols:
+        # core-hardening (Dec 2026): a globally unique id per sale, generated
+        # by whichever till rang it up. Posting the same uuid twice is
+        # ignored (pos.create_invoice), which is what makes replaying an
+        # offline till's sales safe. Existing rows get one back-filled.
+        conn.execute("ALTER TABLE invoices ADD COLUMN uuid TEXT")
+        rows = conn.execute("SELECT id FROM invoices WHERE uuid IS NULL").fetchall()
+        conn.executemany("UPDATE invoices SET uuid=? WHERE id=?", [(uuid.uuid4().hex, r["id"]) for r in rows])
+    if "origin_ref" not in inv_cols:
+        # The invoice number an offline Cashier Till printed on the customer's
+        # receipt, when the Main Till had to give the sale a different number.
+        conn.execute("ALTER TABLE invoices ADD COLUMN origin_ref TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_uuid ON invoices(uuid)")
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version

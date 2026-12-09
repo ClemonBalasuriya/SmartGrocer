@@ -690,9 +690,11 @@ class SmartGrocerApp(ctk.CTk):
                 if not outcome["still_offline"]:
                     messagebox.showinfo(
                         "Back Online",
-                        f"Reconnected to Main Till — {outcome['synced']} queued transaction(s) synced."
+                        f"Reconnected to Main Till — {outcome['synced']} queued sale(s) synced."
                         if outcome["synced"] else "Reconnected to Main Till — nothing was queued.",
                     )
+                    if outcome.get("review"):
+                        screens._show_sync_review(self, conn)
                 self.refresh_current_frame()
             screens.run_in_background(self, work, done, lambda e: None)
         self._schedule_offline_sync_check()

@@ -2986,8 +2986,12 @@ class POSScreen(BaseScreen):
         customer_row = self._selected_customer_row()
         cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0))
                       for c in self.cart]
-        pos.hold_cart(self.conn, staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
-                       customer_id=customer_row["id"] if customer_row else None)
+        try:
+            pos.hold_cart(self.conn, staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
+                           customer_id=customer_row["id"] if customer_row else None)
+        except ValueError as e:  # e.g. offline_sync.OfflineWriteBlocked - this till can't reach the Main Till
+            messagebox.showwarning("Can't hold this cart right now", str(e))
+            return
         messagebox.showinfo("Held", "Cart held. Use 'Resume Held' to bring it back later.")
         self.clear_cart()
 
@@ -6108,13 +6112,14 @@ class NetworkScreen(BaseScreen):
                 )
             elif is_offline_conn:
                 self.status_detail.configure(
-                    text=(f"Working offline - {pending} transaction(s) queued and will sync automatically "
+                    text=(f"Working offline - {pending} sale(s) queued and will sync automatically "
                           f"once the Main Till is reachable again (checked every 20s), or press \"Sync Now\". "
-                          "Sales, stock and everything else keep working meanwhile from this till's own "
-                          "local copy of the shop's data."
+                          "Selling keeps working from this till's own copy of the shop's data; other changes "
+                          "(customers, stock, held carts, settings) wait until the till is back online."
                           if pending else
                           "Working offline - nothing queued yet. Sales made now will sync automatically "
-                          "once the Main Till is reachable again, or press \"Sync Now\".")
+                          "once the Main Till is reachable again, or press \"Sync Now\". Other changes "
+                          "(customers, stock, held carts, settings) wait until the till is back online.")
                 )
             else:
                 self.status_detail.configure(
@@ -6243,9 +6248,11 @@ class NetworkScreen(BaseScreen):
             else:
                 messagebox.showinfo(
                     "Synced",
-                    f"Reconnected - {outcome['synced']} queued transaction(s) synced to the Main Till."
+                    f"Reconnected - {outcome['synced']} queued sale(s) synced to the Main Till."
                     if outcome["synced"] else "Reconnected to the Main Till.",
                 )
+            if outcome.get("review"):
+                _show_sync_review(self, conn)
             self.refresh()
 
         run_in_background(self, work, done, lambda e: (self.sync_now_btn.configure(state="normal"), self.refresh()))
@@ -6468,3 +6475,24 @@ class ActivityLogScreen(BaseScreen):
         btn_row.pack(fill="x", padx=12, pady=(4, 12))
         styled_button(btn_row, "Save", save, kind="primary").pack(side="left")
         styled_button(btn_row, "Save & Send Test", send_test, kind="secondary").pack(side="left", padx=8)
+
+
+def _show_sync_review(parent, conn) -> None:
+    """Tell the cashier/owner about offline sales the Main Till could not
+    accept automatically (e.g. a product deleted while this till was
+    offline), so nobody assumes they synced. Details stay in the outbox;
+    nothing is lost."""
+    entries = [e for e in conn.sync_log(limit=200) if e["status"] == "review"]
+    if not entries:
+        return
+    lines = [
+        f"- {e['local_invoice_no'] or 'entry ' + str(e['id'])} ({e['queued_at']}): {e['last_error']}"
+        for e in entries[:10]
+    ]
+    more = f"\n...and {len(entries) - 10} more." if len(entries) > 10 else ""
+    messagebox.showwarning(
+        "Some offline sales need checking",
+        f"{len(entries)} offline sale(s) could not be added to the Main Till automatically. "
+        "They are kept safely on this till. Check them with the Owner:\n\n" + "\n".join(lines) + more,
+        parent=parent,
+    )

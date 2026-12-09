@@ -1019,7 +1019,7 @@ def test_offline_connection_falls_back_and_syncs_on_reconnect():
 
         server.start(port=18790)  # Main Till is back
         outcome = till.try_reconnect()
-        assert outcome == {"synced": outcome["synced"], "failed": 0, "still_offline": False}
+        assert outcome["failed"] == 0 and outcome["review"] == 0 and outcome["still_offline"] is False
         assert till.is_online is True
         assert till.pending_count == 0
 
