@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Finance</h1><p class="sub">{{ start }} to {{ end_incl }}</p>{{ filter(start, end_incl, 'finance') }}
+<div class="cards">
+<div class="card"><div class="k">Net sales</div><div class="v">{{ money(p.net_sales) }}</div></div>
+<div class="card"><div class="k">Gross profit</div><div class="v">{{ money(p.gross_profit) }}</div><div class="n">{{ p.margin_pct }}% margin</div></div>
+<div class="card"><div class="k">Expenses</div><div class="v">{{ money(p.expenses) }}</div></div>
+<div class="card"><div class="k">Waste</div><div class="v">{{ money(p.waste) }}</div></div>
+<div class="card"><div class="k">Net operating result</div><div class="v {{ 'good' if p.net_operating_result >= 0 else 'bad' }}">{{ money(p.net_operating_result) }}</div><div class="n">profit − expenses − waste</div></div>
+</div>
+<section>{{ pnl_chart|safe }}</section>
+<section><h2>Profit and loss by month</h2>{{ table(months, [('month','Month',''),('net_sales','Net sales','money'),('gross_profit','Gross profit','money'),('expenses','Expenses','money'),('waste','Waste','money'),('net','Net result','money')]) }}
+<p><a class="btn" href="/export/pnl.csv">Download (CSV)</a></p></section>
+<div class="grid2"><section><h2>Expenses</h2>{{ table(p.expense_lines, [('category','Category',''),('amount','LKR','money')], 'No expenses entered for this period.') }}</section>
+<section><h2>Cash drawer (day close)</h2>{{ table(sessions, [('opened_at','Opened',''),('staff','By',''),('expected_cash','Expected','money'),('counted_cash','Counted','money'),('variance','Over/short','money')], 'No cash sessions yet.') }}</section></div>
+{% if tax %}<section><h2>VAT</h2>{{ table(tax, [('rate_label','Rate',''),('taxable','Taxable value','money'),('tax','VAT','money')], 'No VAT in this period.') }}</section>{% endif %}
+{% endblock %}

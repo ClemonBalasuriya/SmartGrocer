@@ -1,0 +1,7 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Products</h1><p class="sub">{{ start }} to {{ end_incl }} · {{ pareto.products_for_80pct }} of {{ pareto.products_with_profit }} profitable items make 80% of the profit.</p>
+{{ filter(start, end_incl, 'products') }}
+<div class="grid2"><section>{{ by_profit_chart|safe }}</section><section>{{ by_sales_chart|safe }}</section></div>
+<section><h2>Best sellers</h2>{{ table(top, [('name','Item',''),('category','Category',''),('qty','Qty','num'),('sales','Sales','money'),('profit','Profit','money')]) }}
+<p><a class="btn" href="/export/top_products.csv?start={{ start }}&end={{ end_incl }}">Download (CSV)</a></p></section>
+{% endblock %}

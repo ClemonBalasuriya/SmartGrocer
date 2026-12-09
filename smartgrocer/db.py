@@ -493,6 +493,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     from . import expenses, purchases
     expenses.ensure_schema(conn)
     purchases.ensure_schema(conn)
+    from .dashboard import analytics
+    analytics.ensure_schema(conn)
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version

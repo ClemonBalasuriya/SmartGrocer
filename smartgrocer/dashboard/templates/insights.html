@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table %}{% block body %}
+<h1>Insights</h1><p class="sub">Suggestions from the SmartGrocer research models. They never change prices or stock by themselves.</p>
+<form method="post" action="/insights/refresh"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Refresh insights now</button>
+<span class="note">Last computed: {{ computed or 'not yet' }}{% if running %} · refreshing in the background…{% endif %}</span></form>
+{% if notes %}<section>{% for i in notes %}<div class="insight">{{ i.text or i.message or i }}</div>{% endfor %}</section>{% endif %}
+<section><h2>What to order this week</h2><p class="note">Forecast demand for the next 7 days, plus a safety margin, minus what's on hand.</p>
+{{ table(purchase[:25], [('name','Item',''),('on_hand','On hand','num'),('forecast_demand_next_period','Expected to sell','num'),('suggested_reorder_qty','Order','num'),('best_model','Model','')], 'No reorders suggested.') }}
+{% if errors.purchase_list %}<p class="pill bad">{{ errors.purchase_list }}</p>{% endif %}</section>
+<section><h2>Demand forecasts (top sellers)</h2><p class="note">Solid line: last 6 weeks. Dashed: next 14 days. Shaded: 95% range.</p>
+<div class="fc">{% for c in forecast_charts %}<div>{{ c|safe }}</div>{% else %}<p class="muted">Not enough sales history yet (30 days needed).</p>{% endfor %}</div></section>
+<section><h2>Bundles worth offering</h2><p class="note">Pairs customers really buy together, ranked by the profit they already earn.</p>
+{{ table(bundles, bundle_cols, 'No strong pairings found yet.') }}</section>
+<section><h2>Clear before it expires</h2>{{ table(promotions[:20], promo_cols, 'Nothing urgent.') }}</section>
+<section><h2>Slowing down</h2><p class="note">Selling much slower than usual compared with similar items.</p>{{ table(slow[:20], slow_cols, 'No slow movers detected.') }}</section>
+{% endblock %}

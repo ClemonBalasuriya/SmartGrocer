@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Staff and system</h1><p class="sub">{{ start }} to {{ end_incl }}</p>{{ filter(start, end_incl, 'staff') }}
+<section><h2>Cashier performance</h2>{{ table(perf, [('name','Name',''),('role','Role',''),('sales_count','Sales','num'),('sales','LKR','money'),('discounts','Discounts','money'),('voided','Voided','num'),('drawer_variance','Drawer over/short','money')]) }}</section>
+<div class="cards">
+<div class="card"><div class="k">Stock ledger</div><div class="v {{ 'good' if ledger_bad == 0 else 'bad' }}">{{ 'OK' if ledger_bad == 0 else ledger_bad ~ ' batch(es)' }}</div><div class="n">stock explained by movements</div></div>
+<div class="card"><div class="k">Last backup</div><div class="v">{{ backup }}</div></div>
+<div class="card"><div class="k">Database</div><div class="v">{{ db_size }}</div><div class="n">schema v{{ schema }}</div></div>
+<div class="card"><div class="k">Failed logins (7 days)</div><div class="v {{ 'warn' if failed_logins > 0 else '' }}">{{ failed_logins }}</div></div>
+</div>
+<section><h2>Recent activity</h2>{{ table(activity, [('at','When',''),('actor_name','Who',''),('action','Action',''),('target_name','Whom',''),('details','Details','')]) }}</section>
+{% endblock %}

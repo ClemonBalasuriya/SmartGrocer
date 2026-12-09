@@ -83,6 +83,7 @@ class SmartGrocerApp(ctk.CTk):
 
         self.db_path = db_path or db.DEFAULT_DB_PATH
         self.net_server = None
+        self.dashboard_server = None  # owner dashboard web server (smartgrocer.dashboard), started on request
         self.till_config = till_config.load()
 
         # ---- Database / connection setup (unchanged logic) -----------------
@@ -662,6 +663,15 @@ class SmartGrocerApp(ctk.CTk):
         till_config.save("server", pairing_code=self.net_server.pairing_code)
         self.till_config = till_config.load()
 
+    def start_dashboard(self) -> str:
+        """Start the owner dashboard on this PC (Main Till / standalone only) and return its address."""
+        if self.is_client_till():
+            raise ValueError("Open the dashboard from the Main Till - this Cashier Till doesn't hold the shop's data.")
+        if self.dashboard_server is None:
+            from ..dashboard.server import DashboardServer
+            self.dashboard_server = DashboardServer(self.db_path)
+        return self.dashboard_server.start()
+
     def stop_sharing(self) -> None:
         if self.net_server is not None:
             self.net_server.stop()
@@ -724,6 +734,12 @@ class SmartGrocerApp(ctk.CTk):
                     "Please use Reports -> Backup Database, and tell the Owner if this keeps happening.",
                 )
             screens.run_in_background(self, work, lambda _path: None, failed)
+
+            def analytics_work():
+                # Overnight-style refresh of the dashboard's research results (only if older than ~20h).
+                from ..dashboard import analytics
+                return analytics.refresh_if_stale(db_path)
+            screens.run_in_background(self, analytics_work, lambda _r: None, lambda _e: None)
         self.after(self._AUTO_BACKUP_CHECK_INTERVAL_MS, self._auto_backup_tick)
 
     def _schedule_offline_sync_check(self):
@@ -756,6 +772,11 @@ class SmartGrocerApp(ctk.CTk):
             self.mobile_scan_server.stop()
         if self.net_server is not None and self.net_server.running:
             self.net_server.stop()
+        if self.dashboard_server is not None:
+            try:
+                self.dashboard_server.stop()
+            except Exception:
+                pass
         try:
             self.conn.close()
         except Exception:

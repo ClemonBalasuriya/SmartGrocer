@@ -6125,6 +6125,8 @@ class NetworkScreen(BaseScreen):
         self.disconnect_btn.pack(side="left", padx=8)
         styled_button(btn_row, "Receipt Printer", lambda: open_printer_settings_dialog(self),
                       kind="secondary").pack(side="left", padx=8)
+        styled_button(btn_row, "Owner Dashboard", self.open_owner_dashboard,
+                      kind="primary").pack(side="left", padx=8)
 
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))
@@ -6278,6 +6280,25 @@ class NetworkScreen(BaseScreen):
 
         dialog.bind("<Return>", lambda e: connect())
         styled_button(dialog, "Connect", connect, kind="primary", width=140).pack(pady=18)
+
+    def open_owner_dashboard(self):
+        """Start the owner dashboard and show the address to open on a phone/laptop on the shop Wi-Fi."""
+        try:
+            url = self.app.start_dashboard()
+        except ImportError:
+            messagebox.showerror(
+                "Dashboard not installed",
+                "The dashboard needs three more packages. On this PC run:\n\n"
+                "    venv\\Scripts\\pip install -r requirements.txt\n\nthen restart SmartGrocer.")
+            return
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Can't start the dashboard", str(e))
+            return
+        messagebox.showinfo(
+            "Owner Dashboard",
+            f"Open this address on a phone or laptop connected to the shop Wi-Fi:\n\n{url}\n\n"
+            "Log in with an Owner or Admin PIN. The first time, the browser warns the connection is "
+            "\"not private\" (the certificate is made by this PC, not bought) - choose Advanced, then Continue.")
 
     def sync_now(self):
         conn = self.app.conn
