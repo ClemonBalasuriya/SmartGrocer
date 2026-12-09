@@ -219,3 +219,98 @@ def test_escpos_receipt_bytes_have_init_drawer_kick_and_cut():
     out = Path(tempfile.mkdtemp()) / "r.bin"
     printing.send(data, {**printing.DEFAULT_CONFIG, "mode": "file", "file_path": str(out)})
     assert out.read_bytes() == data
+
+
+# --------------------------------------------------------------------------- #
+# Phase 9 - VAT and RAMIS
+# --------------------------------------------------------------------------- #
+
+from smartgrocer import tax  # noqa: E402
+from smartgrocer.ramis import adapter as ramis_adapter, queue as ramis_queue  # noqa: E402
+
+
+def _vat_shop(inclusive=True):
+    conn, path = _empty_db()
+    tax.update_settings(conn, business_name="Balasuriya Stores", business_tin="123456789",
+                        vat_reg_no="123456789-7000", prices_include_vat=1 if inclusive else 0)
+    tax.update_settings(conn, vat_registered=1)
+    return conn, path
+
+
+def test_a_shop_without_vat_sees_no_tax_anywhere():
+    conn, _ = _empty_db()
+    rice = _product(conn, "111", "Rice", 118, 5)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)])
+    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (sale.invoice_id,)).fetchone()
+    assert inv["tax_total"] == 0 and sale.net_total == 118
+    assert "VAT" not in receipts.build_receipt_text(conn, sale.invoice_id)
+
+
+def test_vat_cannot_be_switched_on_without_tin():
+    conn, _ = _empty_db()
+    with pytest.raises(ValueError):
+        tax.update_settings(conn, vat_registered=1)
+
+
+def test_vat_inclusive_prices_keep_the_total_and_show_the_vat():
+    conn, _ = _vat_shop(inclusive=True)
+    rice = _product(conn, "111", "Rice", 118, 5)
+    veg = _product(conn, "222", "Carrots", 200, 5, category="Vegetables")
+    tax.set_category_for_product_category(conn, "Vegetables", "EXEMPT")
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1), pos.CartLine(product_id=veg, qty=1)])
+    inv = conn.execute("SELECT * FROM invoices WHERE id=?", (sale.invoice_id,)).fetchone()
+    assert sale.net_total == 318 and inv["tax_total"] == 18.0
+    text = receipts.build_receipt_text(conn, sale.invoice_id)
+    assert "VAT 18% incl." in text and "TIN: 123456789" in text
+
+
+def test_vat_exclusive_prices_add_the_vat():
+    conn, _ = _vat_shop(inclusive=False)
+    rice = _product(conn, "111", "Rice", 100, 5)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=2)])
+    assert sale.net_total == 236.0
+    assert conn.execute("SELECT tax_total FROM invoices WHERE id=?", (sale.invoice_id,)).fetchone()[0] == 36.0
+
+
+def test_rate_change_applies_from_its_date_and_keeps_history():
+    conn, _ = _vat_shop()
+    tax.change_rate(conn, "STANDARD", 20.0, "2030-01-01", note="hypothetical")
+    assert tax.rate_for(conn, "STANDARD", "2029-12-31") == 18.0
+    assert tax.rate_for(conn, "STANDARD", "2030-01-01") == 20.0
+    rice = _product(conn, "111", "Rice", 120, 5)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)], sold_at="2030-02-01T10:00:00")
+    assert conn.execute("SELECT tax_rate FROM invoice_items WHERE invoice_id=?", (sale.invoice_id,)).fetchone()[0] == 20.0
+
+
+def test_vat_summary_nets_out_returns():
+    conn, _ = _vat_shop()
+    rice = _product(conn, "111", "Rice", 118, 10)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=3)])
+    pos.return_items(conn, sale.invoice_id, [(rice, sale.lines[0][1], 1)])
+    today = __import__("datetime").date.today().isoformat()
+    summary = tax.tax_summary(conn, today, "9999-12-31")
+    assert summary == [{"rate": 18.0, "rate_label": "18%", "taxable": 200.0, "tax": 36.0}]
+
+
+def test_ramis_queue_submits_retries_and_never_sends_twice():
+    conn, _ = _vat_shop()
+    rice = _product(conn, "111", "Rice", 118, 10)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=2)])
+    pos.return_items(conn, sale.invoice_id, [(rice, sale.lines[0][1], 1)])
+    tax.issue_debit_note(conn, sale.invoice_id, 59, "undercharged")
+    assert ramis_queue.enqueue_new_documents(conn) == 0          # RAMIS still switched off
+    tax.update_settings(conn, ramis_enabled=1)
+    assert ramis_queue.enqueue_new_documents(conn) == 3          # invoice + credit note + debit note
+    assert ramis_queue.enqueue_new_documents(conn) == 0          # not queued twice
+    mock = ramis_adapter.MockRamisAdapter(offline=True)
+    assert ramis_queue.process(conn, mock)["failed"] == 3
+    mock.offline = False
+    from datetime import datetime, timedelta
+    assert ramis_queue.process(conn, mock, now=datetime.now() + timedelta(hours=5))["submitted"] == 3
+    assert ramis_queue.status_counts(conn) == {"submitted": 3}
+    assert len(mock.received) == 3
+
+
+def test_real_ramis_adapter_refuses_to_run_without_the_official_spec():
+    with pytest.raises(NotImplementedError):
+        ramis_adapter.IrdWebApiAdapter()

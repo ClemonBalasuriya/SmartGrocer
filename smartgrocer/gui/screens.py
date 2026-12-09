@@ -4752,6 +4752,8 @@ class ReportsScreen(BaseScreen):
         styled_button(top, "Run Report", self.run_report).pack(side="left", padx=8)
         styled_button(top, "Export CSV", self.export, kind="secondary").pack(side="left", padx=8)
         styled_button(top, "Backup Database", self.backup, kind="secondary").pack(side="left", padx=20)
+        styled_button(top, "Tax / VAT Settings", lambda: open_tax_settings_dialog(self),
+                      kind="secondary").pack(side="left", padx=8)
 
         self.cashier_row = ctk.CTkFrame(self, fg_color="transparent")
         ctk.CTkLabel(self.cashier_row, text="Staff:", text_color=theme.TEXT_DARK).pack(side="left", padx=(12, 4))
@@ -6997,3 +6999,80 @@ class ExpensesScreen(BaseScreen):
             messagebox.showerror("Can't cancel", str(e))
             return
         self.refresh()
+
+
+# --------------------------------------------------------------------------- #
+# Phase 9 (Dec 2026): VAT settings (Owner only). VAT is off by default.
+# --------------------------------------------------------------------------- #
+
+from .. import tax as tax_module  # noqa: E402
+
+
+def open_tax_settings_dialog(screen) -> None:
+    conn = screen.conn
+    if not permissions_module.can(conn, screen.app.current_staff_id, "settings.tax"):
+        messagebox.showwarning("Owner required", "Only the Owner can change VAT settings.")
+        return
+    st = tax_module.settings(conn)
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Tax / VAT Settings")
+    fit_dialog(dialog, 480, 640)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+    body.pack(fill="both", expand=True)
+    ctk.CTkLabel(body, text=("Only switch VAT on if the business is VAT-registered with the IRD "
+                             "(required above LKR 60 million of taxable sales a year). Check the IRD's current "
+                             "rates and exempt items first."),
+                 wraplength=420, justify="left", text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16, pady=(14, 6))
+    fields = {}
+    for key, label in (("business_name", "Business name"), ("business_address", "Business address"),
+                       ("business_tin", "Business TIN"), ("vat_reg_no", "VAT registration number")):
+        ctk.CTkLabel(body, text=label + ":").pack(anchor="w", padx=16, pady=(8, 0))
+        var = tk.StringVar(value=st.get(key) or "")
+        ctk.CTkEntry(body, textvariable=var, width=420).pack(padx=16)
+        fields[key] = var
+    vat_var = tk.BooleanVar(value=bool(st.get("vat_registered")))
+    incl_var = tk.BooleanVar(value=bool(st.get("prices_include_vat", 1)))
+    ctk.CTkCheckBox(body, text="This business is VAT-registered (show and record VAT)", variable=vat_var).pack(anchor="w", padx=16, pady=(14, 4))
+    ctk.CTkCheckBox(body, text="Shelf prices already include VAT (normal for a shop)", variable=incl_var).pack(anchor="w", padx=16, pady=4)
+    ctk.CTkLabel(body, text="Tax category for items not set individually:").pack(anchor="w", padx=16, pady=(10, 0))
+    default_var = tk.StringVar(value=st.get("default_tax_category") or "STANDARD")
+    ctk.CTkOptionMenu(body, values=list(tax_module.CATEGORIES), variable=default_var, width=420).pack(padx=16)
+
+    ctk.CTkLabel(body, text="Set a whole product category at once:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=16, pady=(16, 2))
+    row = ctk.CTkFrame(body, fg_color="transparent")
+    row.pack(fill="x", padx=16)
+    cats = pos.list_categories(conn) or ["(none)"]
+    pcat_var, tcat_var = tk.StringVar(value=cats[0]), tk.StringVar(value="EXEMPT")
+    ctk.CTkOptionMenu(row, values=cats, variable=pcat_var, width=200).pack(side="left")
+    ctk.CTkOptionMenu(row, values=list(tax_module.CATEGORIES), variable=tcat_var, width=120).pack(side="left", padx=6)
+
+    def apply_category():
+        n = tax_module.set_category_for_product_category(conn, pcat_var.get(), tcat_var.get())
+        messagebox.showinfo("Updated", f"{n} product(s) in {pcat_var.get()} set to {tcat_var.get()}.", parent=dialog)
+
+    styled_button(row, "Apply", apply_category, kind="secondary").pack(side="left")
+    rates = ", ".join(f"{r['category']} {r['rate_pct']:g}% from {r['valid_from']}" for r in tax_module.rate_history(conn)
+                      if r["valid_to"] is None)
+    ctk.CTkLabel(body, text=f"Rates in force: {rates}", wraplength=420, justify="left",
+                 text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16, pady=(12, 0))
+    ctk.CTkLabel(body, text=("RAMIS e-invoicing: not connected. The IRD has not yet published the integration "
+                             "specification for shops; SmartGrocer keeps a submission queue ready for it."),
+                 wraplength=420, justify="left", text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16, pady=(8, 0))
+
+    def save():
+        values = {k: v.get().strip() or None for k, v in fields.items()}
+        values.update(prices_include_vat=1 if incl_var.get() else 0, default_tax_category=default_var.get())
+        try:
+            tax_module.update_settings(conn, **values)
+            tax_module.update_settings(conn, vat_registered=1 if vat_var.get() else 0)
+        except ValueError as e:
+            messagebox.showerror("Check the settings", str(e), parent=dialog)
+            return
+        audit.record(conn, actor_staff_id=screen.app.current_staff_id, action="settings.tax",
+                     details=f"VAT {'on' if vat_var.get() else 'off'}, prices {'incl.' if incl_var.get() else 'excl.'} VAT")
+        messagebox.showinfo("Saved", "Tax settings saved.", parent=dialog)
+        dialog.destroy()
+
+    styled_button(dialog, "Save", save, kind="primary").pack(pady=12)

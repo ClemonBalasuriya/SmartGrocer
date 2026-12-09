@@ -25,6 +25,7 @@ from . import customers as customers_module
 from . import ledger
 from . import money as m
 from . import netclient
+from . import tax as tax_module
 from . import suppliers as suppliers_module
 
 PRICE_FIELD = {"cash": "cash_price", "credit": "credit_price", "wholesale": "wholesale_price"}
@@ -510,8 +511,9 @@ def _insert_invoice_header(conn, values: tuple, invoice_no_hint: str | None) -> 
         try:
             cur = conn.execute(
                 """INSERT INTO invoices (invoice_no, uuid, datetime, staff_id, customer_name, customer_id,
-                   price_tier, payment_type, subtotal, discount, net_total, cash_paid, balance, origin_ref)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   price_tier, payment_type, subtotal, discount, net_total, cash_paid, balance,
+                   tax_total, prices_include_vat, customer_tin, origin_ref)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (invoice_no, *values, invoice_no_hint if invoice_no_hint and invoice_no_hint != invoice_no else None),
             )
             return cur.lastrowid, invoice_no
@@ -643,6 +645,19 @@ def create_invoice(
     net_total = m.total(r[5] for r in item_rows)  # the invoice IS the sum of its lines
     discount_total = m.money(subtotal - net_total)
 
+    # VAT (tax.py) - all zeros unless the shop is VAT-registered. With
+    # VAT-inclusive prices (normal retail) the total doesn't change; with
+    # exclusive prices the VAT is added on top of the lines.
+    sold_at = sold_at or datetime.now().isoformat(timespec="seconds")
+    line_tax, tax_added, prices_include_vat = tax_module.line_taxes(
+        conn, item_rows, {p["id"]: p for p, _, _ in plan}, sold_at)
+    tax_total = m.total(t for _, t in line_tax)
+    net_total = m.money(net_total + tax_added)
+    customer_tin = None
+    if customer_id is not None and tax_total:
+        row = conn.execute("SELECT tin FROM customers WHERE id=?", (customer_id,)).fetchone()
+        customer_tin = row["tin"] if row else None
+
     credit_amount = 0.0
     if payments:
         payments = [(method, m.money(amount)) for method, amount in payments]
@@ -677,8 +692,6 @@ def create_invoice(
         # tendered - change handed back leaves the same drawer.
         recorded_payments = [(payment_type, m.money(min(paid, net_total)))]
 
-    sold_at = sold_at or datetime.now().isoformat(timespec="seconds")
-
     # ---- 3. Write everything in one transaction. ----
     command_payload = {
         "staff_id": staff_id,
@@ -704,13 +717,14 @@ def create_invoice(
             invoice_id, invoice_no = _insert_invoice_header(
                 conn,
                 (txn_uuid, sold_at, staff_id, customer_name, customer_id, price_tier, payment_type,
-                 subtotal, discount_total, net_total, paid, balance),
+                 subtotal, discount_total, net_total, paid, balance, tax_total,
+                 1 if prices_include_vat else 0, customer_tin),
                 invoice_no_hint,
             )
             conn.executemany(
-                """INSERT INTO invoice_items (invoice_id,product_id,batch_id,qty,unit_price,discount,line_total)
-                   VALUES (?,?,?,?,?,?,?)""",
-                [(invoice_id, *row) for row in item_rows],
+                """INSERT INTO invoice_items (invoice_id,product_id,batch_id,qty,unit_price,discount,line_total,
+                   tax_rate,tax_amount) VALUES (?,?,?,?,?,?,?,?,?)""",
+                [(invoice_id, *row, rate, tax) for row, (rate, tax) in zip(item_rows, line_tax)],
             )
             conn.executemany(
                 "INSERT INTO invoice_payments (invoice_id, method, amount) VALUES (?,?,?)",

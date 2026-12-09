@@ -495,6 +495,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     purchases.ensure_schema(conn)
     from .dashboard import analytics
     analytics.ensure_schema(conn)
+    # Phase 9 - VAT (off by default) and the RAMIS submission queue.
+    from . import tax
+    tax.ensure_schema(conn)
+    from .ramis import queue as ramis_queue
+    ramis_queue.ensure_schema(conn)
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version
