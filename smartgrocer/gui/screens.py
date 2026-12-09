@@ -50,6 +50,11 @@ def make_treeview(parent, columns: list[str], widths: dict[str, int] | None = No
     tree.master_frame = frame  # convenience handle so callers can .pack()/.grid() `frame`
 
     def _tree_mousewheel(event):
+        try:
+            if tree.yview() == (0.0, 1.0):
+                return None  # All rows fit; propagate scroll to parent container
+        except Exception:
+            pass
         if hasattr(event, "delta") and event.delta:
             accum = getattr(tree, "_tree_wheel_accum", 0.0) + event.delta
             rows_to_scroll = int(accum / 40.0)
@@ -58,11 +63,13 @@ def make_treeview(parent, columns: list[str], widths: dict[str, int] | None = No
                 tree.yview_scroll(-rows_to_scroll, "units")
             else:
                 tree._tree_wheel_accum = accum
+            return "break"
         elif getattr(event, "num", None) == 4:
             tree.yview_scroll(-2, "units")
+            return "break"
         elif getattr(event, "num", None) == 5:
             tree.yview_scroll(2, "units")
-        return "break"
+            return "break"
 
     tree.bind("<MouseWheel>", _tree_mousewheel)
     tree.bind("<Button-4>", _tree_mousewheel)
@@ -1237,17 +1244,89 @@ class DashboardScreen(BaseScreen):
 
         for w in self.insights_container.winfo_children():
             w.destroy()
-        for card in rag_insights.dashboard_insights(self.conn):
+
+        cards = rag_insights.dashboard_insights(self.conn)
+
+        # Kind → action hint mapping for actionable insight types
+        _action_hints = {
+            "expiry":   "→  Open Promotions & Expiry screen to apply discounts",
+            "stock":    "→  Open Inventory and use Receive Stock (GRN) to reorder",
+            "festival": "→  Build stock of Snacks, Beverages, Bakery & Dairy now",
+        }
+        # Kind → human-readable badge label
+        _kind_labels = {
+            "festival": "🎉 UPCOMING FESTIVAL",
+            "expiry":   "⏰ EXPIRY ALERT",
+            "stock":    "📦 LOW STOCK",
+            "ok":       "✅ ALL CLEAR",
+        }
+
+        for card in cards:
             icon, accent = theme.insight_style(card["kind"])
-            row = ctk.CTkFrame(self.insights_container, corner_radius=8, fg_color=theme.BG_LIGHT)
-            row.pack(fill="x", pady=4)
-            ctk.CTkFrame(row, width=4, fg_color=accent, corner_radius=0).pack(side="left", fill="y")
+            kind_label = _kind_labels.get(card["kind"], card["kind"].upper())
+
+            # Split text into title (first sentence) + body (rest)
+            raw_text = card["text"]
+            dot_idx = raw_text.find(". ")
+            if dot_idx > 0 and dot_idx < 120:
+                title_text = raw_text[: dot_idx + 1]
+                body_text = raw_text[dot_idx + 2 :]
+            else:
+                title_text = raw_text
+                body_text = ""
+
+            row = ctk.CTkFrame(
+                self.insights_container, corner_radius=10,
+                fg_color=theme.BG_LIGHT,
+                border_width=1, border_color=theme.BORDER,
+            )
+            row.pack(fill="x", pady=5)
+
+            # Thick colored left accent stripe
+            ctk.CTkFrame(row, width=6, fg_color=accent, corner_radius=0).pack(side="left", fill="y")
+
             inner = ctk.CTkFrame(row, fg_color="transparent")
-            inner.pack(side="left", fill="both", expand=True, padx=(12, 14), pady=10)
-            ctk.CTkLabel(inner, text=icon, font=ctk.CTkFont(size=15), text_color=theme.TEXT_DARK).pack(
-                side="left", anchor="n", padx=(0, 10))
-            ctk.CTkLabel(inner, text=card["text"], font=ctk.CTkFont(size=12), text_color=theme.TEXT_DARK,
-                         wraplength=820, justify="left", anchor="w").pack(side="left", fill="both", expand=True)
+            inner.pack(side="left", fill="both", expand=True, padx=(14, 16), pady=12)
+
+            # Top row: icon + kind badge (right-aligned)
+            top_row = ctk.CTkFrame(inner, fg_color="transparent")
+            top_row.pack(fill="x")
+            ctk.CTkLabel(
+                top_row, text=icon,
+                font=ctk.CTkFont(size=18), text_color=accent,
+            ).pack(side="left", padx=(0, 8))
+            ctk.CTkLabel(
+                top_row, text=kind_label,
+                font=ctk.CTkFont(family="Segoe UI", size=9, weight="bold"),
+                text_color=accent,
+            ).pack(side="right")
+
+            # Title line (bold)
+            ctk.CTkLabel(
+                inner, text=title_text,
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                text_color=theme.TEXT_DARK,
+                wraplength=760, justify="left", anchor="w",
+            ).pack(fill="x", pady=(4, 0))
+
+            # Body text (smaller, if there is any)
+            if body_text:
+                ctk.CTkLabel(
+                    inner, text=body_text,
+                    font=ctk.CTkFont(family="Segoe UI", size=11),
+                    text_color=theme.TEXT_MUTED,
+                    wraplength=760, justify="left", anchor="w",
+                ).pack(fill="x", pady=(2, 0))
+
+            # Action hint for actionable card types
+            hint = _action_hints.get(card["kind"])
+            if hint:
+                ctk.CTkLabel(
+                    inner, text=hint,
+                    font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+                    text_color=accent,
+                    anchor="w",
+                ).pack(anchor="w", pady=(6, 0))
 
     def ask_question(self):
         question = self.ask_entry.get().strip()
@@ -1692,9 +1771,13 @@ class POSScreen(BaseScreen):
         cart_hdr.grid(row=0, column=0, sticky="ew")
         cart_hdr.grid_columnconfigure(0, weight=1)
         cart_hdr.grid_propagate(False)
-        ctk.CTkLabel(cart_hdr, text="\U0001f6d2  CART  \u2014  Items in this Sale",
+        self.cart_hdr_label = ctk.CTkLabel(cart_hdr, text="\U0001f6d2  CART  \u2014  0 items",
                      font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
-                     text_color=theme.TEXT_ON_DARK).grid(row=0, column=0, sticky="w", padx=14)
+                     text_color=theme.TEXT_ON_DARK)
+        self.cart_hdr_label.grid(row=0, column=0, sticky="w", padx=14)
+        ctk.CTkLabel(cart_hdr, text="Del=remove  +/\u2212=qty  F2=checkout",
+                     font=ctk.CTkFont(family="Segoe UI", size=8),
+                     text_color="#475569").grid(row=0, column=1, sticky="e", padx=14)
 
         cart_inner = ctk.CTkFrame(cart_card, fg_color="transparent")
         cart_inner.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
@@ -1811,6 +1894,101 @@ class POSScreen(BaseScreen):
         # Track which entry box had focus last (for phone scanner routing)
         self._mark_focus("search")
 
+        # ── KEYBOARD SHORTCUTS ───────────────────────────────────────────────
+        # Industry-standard POS keyboard shortcuts for speed:
+        #   F1          → focus search box (most common action)
+        #   F2          → proceed to checkout
+        #   F3          → hold invoice
+        #   F4          → resume held invoice
+        #   Delete      → remove selected cart line
+        #   Escape      → clear search box, refocus search
+        #   + / =       → increment qty on selected cart line by 1
+        #   - / _       → decrement qty on selected cart line by 1
+        #   F5          → refresh quick-add tiles
+        self.after(100, self._setup_keyboard_shortcuts)
+
+    # ── KEYBOARD SHORTCUT HANDLERS ───────────────────────────────────────────
+
+    def _setup_keyboard_shortcuts(self) -> None:
+        """Binds POS shortcuts to the root window safely (avoiding CTkBaseClass.bind_all).
+        Guards all actions so they only execute if POSScreen is currently visible."""
+        try:
+            root = self.winfo_toplevel()
+        except Exception:
+            return
+
+        def _pos_only(fn):
+            def handler(event=None):
+                if not self.winfo_ismapped():
+                    return None
+                return fn()
+            return handler
+
+        root.bind("<F1>", _pos_only(lambda: self.search_entry.focus_set()), add="+")
+        root.bind("<F2>", _pos_only(lambda: self.checkout()), add="+")
+        root.bind("<F3>", _pos_only(lambda: self.hold_invoice()), add="+")
+        root.bind("<F4>", _pos_only(lambda: self.resume_invoice()), add="+")
+        root.bind("<Delete>", _pos_only(self._kb_delete), add="+")
+        root.bind("<Escape>", _pos_only(self._kb_escape), add="+")
+        root.bind("<equal>", _pos_only(lambda: self._kb_adjust_qty(+1)), add="+")
+        root.bind("<plus>", _pos_only(lambda: self._kb_adjust_qty(+1)), add="+")
+        root.bind("<KP_Add>", _pos_only(lambda: self._kb_adjust_qty(+1)), add="+")
+        root.bind("<minus>", _pos_only(lambda: self._kb_adjust_qty(-1)), add="+")
+        root.bind("<underscore>", _pos_only(lambda: self._kb_adjust_qty(-1)), add="+")
+        root.bind("<KP_Subtract>", _pos_only(lambda: self._kb_adjust_qty(-1)), add="+")
+        root.bind("<F5>", _pos_only(self._refresh_quick_items), add="+")
+
+    def _kb_delete(self) -> None:
+        """Delete key: remove the currently selected cart line — only fires
+        when an entry box doesn't consume the Delete key itself (i.e. the
+        cart tree has focus or no focused widget is an entry)."""
+        try:
+            focused = self.focus_get()
+            if focused and str(focused).endswith(".entry"):
+                return  # let Delete work normally inside text boxes
+        except Exception:
+            pass
+        self.remove_selected_line()
+
+    def _kb_escape(self) -> None:
+        """Escape: clear the search box and re-focus it for the next scan."""
+        self.search_var.set("")
+        tree_clear(self.results_tree)
+        self._search_results = []
+        self.search_status_label.configure(text="")
+        self.search_entry.focus_set()
+
+    def _kb_adjust_qty(self, delta: int) -> None:
+        """+ or - key: increment/decrement the quantity of the selected cart
+        line by `delta`. Respects offer discounts (re-prices the line). The
+        +/- keys are only wired here so they still type normally in entry
+        boxes — the guard below catches that."""
+        try:
+            focused = self.focus_get()
+            if focused and str(focused).endswith(".entry"):
+                return  # let +/- type into text boxes normally
+        except Exception:
+            pass
+        sel = self.cart_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if not (0 <= idx < len(self.cart)):
+            return
+        line = self.cart[idx]
+        new_qty = max(1, line["qty"] + delta)
+        p = self.conn.execute("SELECT category FROM products WHERE id=?", (line["product_id"],)).fetchone()
+        category = p["category"] if p else None
+        discount, offer_name = offers_module.line_discount_amount(
+            self.conn, line["product_id"], category, new_qty, line["unit_price"], self._current_is_loyalty())
+        line["qty"] = new_qty
+        line["discount"] = discount
+        line["offer_name"] = offer_name
+        self.refresh_cart()
+        # Re-select the same row after refresh
+        if idx < len(self.cart):
+            self.cart_tree.selection_set(str(idx))
+            self.cart_tree.focus(str(idx))
 
     def on_show(self):
         if isinstance(self.app.conn, offline_sync.OfflineConnection) and not self.app.conn.is_online:
@@ -2311,40 +2489,38 @@ class POSScreen(BaseScreen):
                         iid=str(p["id"]))
 
     def do_search(self):
-        # This box's whole job is to look up and show matches in the
-        # results table above the cart, whether typed or scanned - it
-        # never adds anything to the cart on its own. (An earlier version
-        # skipped straight to the cart on an exact barcode match, on the
-        # theory that it saved a click - but that made a scan into this
-        # box behave exactly like scanning into "Add item - barcode"
-        # instead, which is the opposite of the point of having two
-        # separate boxes: this one is for finding and reviewing an item
-        # first, that one is for adding it immediately.) An exact code
-        # still surfaces here - search_products below matches on code as
-        # well as name, so a full/exact code match is simply the one row
-        # that comes back - the cashier picks it from the table (double-
-        # click, or select it and use the Qty/"Add to Cart" row below)
-        # same as any other search result.
+        """Run the search and show results. If exactly ONE product matches
+        (typical for a barcode scan that produces a unique code), add it
+        to the cart immediately — this is the standard behavior on all
+        professional POS systems when a scanner lands in the search box.
+        With multiple matches, show them in the results table for the
+        cashier to pick from. With no match, show the not-found hint."""
         query = self.search_var.get().strip()
         if not query:
             self.search_status_label.configure(text="")
             return
 
         self._search_results = pos.search_products(self.conn, query, category=self._selected_category())
+
+        # ── AUTO-ADD on exact / single match ────────────────────────────────
+        # If the search yields exactly one result (overwhelmingly common for
+        # a barcode scan), add it to the cart immediately and clear the box —
+        # the cashier doesn't need to select it from the table first.
+        if len(self._search_results) == 1:
+            self._add_product_to_cart(self._search_results[0]["id"])
+            self.search_var.set("")
+            self.qty_var.set("1")
+            self.search_status_label.configure(text="")
+            tree_clear(self.results_tree)
+            self._search_results = []
+            return
+
         tree_clear(self.results_tree)
         for p in self._search_results:
             stock = pos.get_stock_on_hand(self.conn, p["id"])
             tree_insert(self.results_tree, (p["code"], p["name_en"], f"{p['cash_price']:.2f}", f"{stock:.0f}"),
                         iid=str(p["id"]))
         if not self._search_results:
-            # Previously this was a popup (messagebox.showinfo) - spelling
-            # this out and echoing back exactly what was searched for
-            # still makes a genuine code/name mismatch obvious rather than
-            # the cashier assuming the scan just didn't register, but a
-            # popup blocks the keyboard/mouse until dismissed, which turns
-            # one unmatched code, mid a continuous USB/BT-scanner or
-            # phone-scanner session, into a dead stop for every scan that
-            # follows it - see search_status_label's own comment above.
             self.search_status_label.configure(
                 text=f"Not found: '{query}' isn't in the catalog. If you just added this item, check "
                      "Inventory's Code column for the exact code and compare it with what you're "
@@ -2490,6 +2666,7 @@ class POSScreen(BaseScreen):
     def refresh_cart(self):
         tree_clear(self.cart_tree)
         total = 0.0
+        total_qty = sum(line["qty"] for line in self.cart)
         for i, line in enumerate(self.cart):
             discount = line.get("discount", 0.0)
             line_total = line["qty"] * line["unit_price"] - discount
@@ -2505,6 +2682,18 @@ class POSScreen(BaseScreen):
                 (line["name"], line["qty"], f"{line['unit_price']:.2f}", discount_text, f"{line_total:.2f}"),
                 iid=str(i),
             )
+        # Update cart header badge with live item / qty count
+        n = len(self.cart)
+        if n == 0:
+            badge = "🛒  CART  —  empty"
+        elif total_qty == n:
+            badge = f"🛒  CART  —  {n} item{'s' if n != 1 else ''}"
+        else:
+            badge = f"🛒  CART  —  {n} line{'s' if n != 1 else ''}, {total_qty:.0f} units"
+        self.cart_hdr_label.configure(text=badge)
+        # Scroll to last row so cashier sees the item just added
+        if self.cart:
+            self.cart_tree.see(str(len(self.cart) - 1))
         self.total_label.configure(text=f"Net Total: LKR {total:,.2f}")
         self._update_payable_label()
 
@@ -2675,36 +2864,116 @@ class POSScreen(BaseScreen):
             messagebox.showerror("Cannot complete sale", str(e))
             return
 
-        receipt_path = None
+        # ── POST-SALE: save receipt then show cash-tendered / confirmation ──
         try:
             receipt_path = receipts_module.save_receipt(self.conn, result.invoice_id)
-            receipts_module.open_for_printing(receipt_path)
         except Exception:
-            pass  # the sale already went through - a receipt failure shouldn't block the cashier
-
-        msg = f"Invoice {result.invoice_no}\nNet total: LKR {result.net_total:,.2f}"
-        if manual_discount > 0:
-            msg += f"\n(includes LKR {manual_discount:,.2f} discount applied at checkout)"
-        if result.balance > 0.01:
-            msg += f"\nChange due: LKR {result.balance:,.2f}"
-        if receipt_path:
-            msg += f"\nReceipt saved to {receipt_path}"
-        messagebox.showinfo("Sale complete", msg)
+            receipt_path = None
+        self._show_sale_complete(result, manual_discount, payment_choice, receipt_path)
         self.clear_cart()
         tree_clear(self.results_tree)
-        # A finished sale is a clean break - the next person at the till
-        # is presumably someone else, so the customer phone box (and
-        # whichever customer it identified) resets back to blank/Walk-in
-        # exactly like this screen looks when it first opens, rather than
-        # silently carrying the last customer over into their sale too.
-        # (Setting customer_var fires _on_customer_changed, which already
-        # updates customer_found_label and reprices/refreshes on its
-        # own - the explicit _refresh_quick_items() below just covers the
-        # already-Walk-in case, where that trace wouldn't otherwise fire.)
         self.customer_suggestion_box.suppress_next_change()
         self.customer_lookup_var.set("")
         self.customer_var.set("Walk-in")
         self._refresh_quick_items()
+
+    def _show_sale_complete(self, result, manual_discount: float, payment_choice: str, receipt_path) -> None:
+        """Professional post-checkout dialog.
+        - For CASH: shows total, lets cashier enter amount tendered, displays
+          change in large green text — updated live as they type.
+        - For all other payments: a clean confirmation card with invoice#,
+          total, and a 'Next Customer' button to dismiss.
+        Uses a Toplevel (not messagebox) so it can be styled properly."""
+        payable = result.net_total
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Sale Complete")
+        dialog.configure(fg_color=theme.CHARCOAL_DARK)
+        fit_dialog(dialog, 420, 380 if payment_choice == "cash" else 280)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        # Header
+        hdr = ctk.CTkFrame(dialog, fg_color=theme.SUCCESS_GREEN, corner_radius=0, height=52)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        ctk.CTkLabel(hdr, text="✔  SALE COMPLETE",
+                     font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+                     text_color="#FFFFFF").pack(expand=True)
+
+        body = ctk.CTkFrame(dialog, fg_color=theme.CHARCOAL_MED, corner_radius=0)
+        body.pack(fill="both", expand=True, padx=0, pady=0)
+
+        # Invoice details
+        info_row = ctk.CTkFrame(body, fg_color="transparent")
+        info_row.pack(fill="x", padx=24, pady=(16, 0))
+        ctk.CTkLabel(info_row, text=f"Invoice:  {result.invoice_no}",
+                     font=ctk.CTkFont(family="Segoe UI", size=11),
+                     text_color="#94A3B8").pack(side="left")
+        if manual_discount > 0:
+            ctk.CTkLabel(info_row, text=f"  |  Discount: LKR {manual_discount:,.2f}",
+                         font=ctk.CTkFont(family="Segoe UI", size=11),
+                         text_color="#94A3B8").pack(side="left")
+
+        # Total payable (large)
+        ctk.CTkLabel(body, text=f"LKR {payable:,.2f}",
+                     font=ctk.CTkFont(family="Segoe UI", size=32, weight="bold"),
+                     text_color=theme.SUCCESS_GREEN).pack(pady=(8, 0))
+        ctk.CTkLabel(body, text=f"Payment: {payment_choice.upper()}",
+                     font=ctk.CTkFont(family="Segoe UI", size=11),
+                     text_color="#64748B").pack()
+
+        if payment_choice == "cash":
+            # CASH TENDERED section
+            ctk.CTkFrame(body, height=1, fg_color="#334155", corner_radius=0).pack(fill="x", padx=20, pady=(12, 8))
+
+            ctk.CTkLabel(body, text="Amount Tendered  (LKR):",
+                         font=ctk.CTkFont(family="Segoe UI", size=11),
+                         text_color="#94A3B8").pack(anchor="w", padx=24)
+
+            tendered_var = tk.StringVar()
+            tendered_entry = ctk.CTkEntry(body, textvariable=tendered_var,
+                                          width=200, height=42, corner_radius=8,
+                                          font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold"),
+                                          fg_color=theme.CHARCOAL_DARK, text_color=theme.TEXT_ON_DARK,
+                                          border_color=theme.TEAL, border_width=2)
+            tendered_entry.pack(pady=(4, 0))
+            tendered_entry.focus_set()
+
+            change_label = ctk.CTkLabel(body, text="Change:  LKR 0.00",
+                                         font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
+                                         text_color="#64748B")
+            change_label.pack(pady=(10, 0))
+
+            def _update_change(*_):
+                try:
+                    given = float(tendered_var.get() or "0")
+                    change = given - payable
+                    if change >= 0:
+                        change_label.configure(
+                            text=f"Change:  LKR {change:,.2f}",
+                            text_color=theme.SUCCESS_GREEN)
+                    else:
+                        change_label.configure(
+                            text=f"Short by:  LKR {abs(change):,.2f}",
+                            text_color=theme.DANGER_RED)
+                except ValueError:
+                    change_label.configure(text="Change:  LKR 0.00", text_color="#64748B")
+
+            tendered_var.trace_add("write", _update_change)
+            tendered_entry.bind("<Return>", lambda e: dialog.destroy())
+
+        btn_row = ctk.CTkFrame(body, fg_color="transparent")
+        btn_row.pack(fill="x", padx=24, pady=(16, 20))
+        styled_button(btn_row, "→  Next Customer", dialog.destroy, kind="success",
+                      width=180, height=40,
+                      font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")).pack(side="right")
+        if receipt_path:
+            ctk.CTkLabel(btn_row, text=f"Receipt: {receipt_path.name if hasattr(receipt_path, 'name') else str(receipt_path)}",
+                         font=ctk.CTkFont(family="Segoe UI", size=9),
+                         text_color="#475569", wraplength=220).pack(side="left")
+
+        dialog.wait_window()
 
     def hold_invoice(self):
         if not self.cart:

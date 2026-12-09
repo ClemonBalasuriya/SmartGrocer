@@ -208,7 +208,7 @@ def patch_customtkinter_scrolling() -> None:
             orig_init(self, *args, **kwargs)
             for ev in ("<TouchpadScroll>", "<Control-TouchpadScroll>", "<Control-MouseWheel>"):
                 try:
-                    self.bind_all(ev, self._mouse_wheel_all, add=True)
+                    self._parent_canvas.bind_all(ev, self._mouse_wheel_all, add=True)
                 except Exception:
                     pass
 
@@ -218,6 +218,13 @@ def patch_customtkinter_scrolling() -> None:
             if widget == self._parent_canvas:
                 return True
             if isinstance(widget, (ttk.Treeview, ttk.Scrollbar, tk.Scrollbar, tk.Listbox, tk.Text)):
+                # If a child treeview has no scrollable rows (fits completely), allow parent frame to scroll
+                if isinstance(widget, ttk.Treeview):
+                    try:
+                        if widget.yview() == (0.0, 1.0):
+                            return getattr(widget, "master", None) is not None and self._check_if_valid_scroll(widget.master)
+                    except Exception:
+                        pass
                 return False
             if isinstance(widget, CTkScrollableFrame):
                 return widget._parent_canvas == self._parent_canvas
@@ -276,7 +283,7 @@ def patch_customtkinter_scrolling() -> None:
                 shift = getattr(self, "_shift_pressed", False)
                 if shift or (dx != 0.0 and dy == 0.0):
                     val = dx if dx != 0.0 else dy
-                    pixel_step = (val / 6.0) if abs(val) >= 120 else (val * 2.5)
+                    pixel_step = (val / 120.0) * 80.0 if abs(val) >= 120 else (val * 3.5)
                     if self._parent_canvas.xview() != (0.0, 1.0):
                         accum = getattr(self, "_x_wheel_accum", 0.0) + pixel_step
                         step = int(accum)
@@ -284,7 +291,7 @@ def patch_customtkinter_scrolling() -> None:
                         if step != 0:
                             self._parent_canvas.xview("scroll", -step, "units")
                 else:
-                    pixel_step = (dy / 6.0) if abs(dy) >= 120 else (dy * 2.5)
+                    pixel_step = (dy / 120.0) * 80.0 if abs(dy) >= 120 else (dy * 3.5)
                     if self._parent_canvas.yview() != (0.0, 1.0):
                         accum = getattr(self, "_y_wheel_accum", 0.0) + pixel_step
                         step = int(accum)

@@ -229,3 +229,76 @@ def export_adjacency_pairs(conn: sqlite3.Connection, min_support: float = 0.02,
             pairs.append((a, b, lift))
     pairs.sort(key=lambda t: -t[2])
     return pairs
+
+
+def export_adjacency_pairs_for_products(conn: sqlite3.Connection, product_ids,
+                                         min_support: float = 0.002,
+                                         min_lift: float = 1.05) -> list[tuple[int, int, float]]:
+    """Same support/lift definitions as export_adjacency_pairs() (support =
+    real co-occurrence count / n_baskets; both single products AND the pair
+    itself must individually clear min_support; lift = pair_support /
+    (support_a * support_b)) but restricted to pairs where at least one
+    product is in `product_ids`, computed directly from real basket
+    co-occurrence rather than export_adjacency_pairs()'s level-wise
+    candidate generation.
+
+    Why this exists: export_adjacency_pairs()'s candidate generation is
+    O(frequent_items^2) at level 2, then scans every basket against every
+    surviving candidate - fine at the proposal's own 2% default (Objective
+    3's live Bundles screen, get_bundle_recommendations(), unchanged), but
+    combinatorially infeasible below about 1% support, where thousands of
+    singleton items start clearing the lower bar: a full-catalog sweep
+    timed out past 170s at min_support=0.005 on the real Pack & Save data
+    (Research Section/Analysis/threshold_experiment.py). Objective 4 NEW's
+    slow-mover matching (clearance.match_bundle_partner()) never needs the
+    full catalog's pairwise graph, only "what pairs with THIS slow mover" -
+    so computing support/lift straight from the baskets that actually touch
+    the products being asked about is both cheap at any threshold and
+    PROVABLY IDENTICAL to filtering export_adjacency_pairs()'s own output
+    down to the same pairs (verified: 0 mismatches across 15 spot-checked
+    products, 26 Nov 2026 controlled threshold experiment). This function
+    does not replace or alter export_adjacency_pairs(), apriori(), or
+    get_bundle_recommendations() - all three, and Objective 3's 12
+    validated bundle rules, are untouched."""
+    baskets = build_baskets(conn)
+    n = len(baskets)
+    if n == 0:
+        return []
+    wanted = set(product_ids)
+
+    item_counts: Counter = Counter()
+    pair_counts: Counter = Counter()
+    for b in baskets:
+        for item in b:
+            item_counts[item] += 1
+        if not (b & wanted):
+            continue
+        for x, y in combinations(b, 2):
+            if x in wanted or y in wanted:
+                key = (x, y) if x < y else (y, x)
+                pair_counts[key] += 1
+
+    item_support = {i: c / n for i, c in item_counts.items()}
+    pairs = []
+    for (a, c), cnt in pair_counts.items():
+        pair_support = cnt / n
+        if pair_support < min_support:
+            continue
+        sa, sb = item_support.get(a), item_support.get(c)
+        if not sa or not sb or sa < min_support or sb < min_support:
+            continue
+        lift = pair_support / (sa * sb)
+        if lift >= min_lift:
+            pairs.append((a, c, lift))
+    pairs.sort(key=lambda t: -t[2])
+    return pairs
+
+
+def export_adjacency_pairs_for_product(conn: sqlite3.Connection, product_id: int,
+                                        min_support: float = 0.002,
+                                        min_lift: float = 1.05) -> list[tuple[int, int, float]]:
+    """export_adjacency_pairs_for_products() for a single product - see that
+    function's docstring. This is the per-call path clearance.match_bundle_
+    partner() uses by default (no precomputed_pairs supplied)."""
+    return export_adjacency_pairs_for_products(conn, [product_id], min_support=min_support,
+                                                min_lift=min_lift)

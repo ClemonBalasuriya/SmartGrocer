@@ -73,6 +73,13 @@ _INTENT_KEYWORDS = [
                        "how business", "how much profit", "profit today", "how much did i make",
                        "revenue today", "how many invoices", "how many bills",
                        "how many sales", "how much money", "how did i do today"]),
+    ("profit", ["profit", "margin", "gross margin", "how profitable", "earnings",
+                 "net profit", "how much did i earn", "profit today", "profit margin"]),
+    ("waste", ["waste", "expired", "threw away", "written off", "wasted stock",
+                "spoilage", "expired stock", "past expiry", "overdue stock"]),
+    ("customers", ["customers", "loyalty customers", "credit customers", "who owes",
+                    "who owes me", "outstanding credit", "how many customers",
+                    "customer count", "credit balance", "customer debt"]),
 ]
 
 # Checked before _INTENT_KEYWORDS, and only against the WHOLE question (after
@@ -376,6 +383,63 @@ def _answer_thanks() -> str:
     return "You're welcome! Ask me anything else, anytime."
 
 
+def _answer_profit(conn: sqlite3.Connection, as_of: date) -> str:
+    """'How profitable am I today?' - gross margin from dashboard KPIs."""
+    from . import reports as reports_module
+    kpis = reports_module.dashboard_kpis(conn, as_of)
+    if kpis["today_invoice_count"] == 0:
+        return "No sales have been recorded today yet, so there's no profit to report. Check back after the shop opens."
+    return (
+        f"Today's gross margin is {kpis['today_gross_margin_pct']}% on "
+        f"LKR {kpis['today_sales_total']:,.0f} of sales across "
+        f"{kpis['today_invoice_count']} invoice(s). "
+        "Gross margin is the percentage of revenue left after subtracting what the goods cost you — "
+        "the higher the better. Check the Reports screen for a full breakdown."
+    )
+
+
+def _answer_waste(conn: sqlite3.Connection, as_of: date) -> str:
+    """'What have I wasted?' - combines stock expiry alerts with waste log."""
+    from . import reports as reports_module
+    waste = reports_module.waste_summary(conn)
+    urgent = [b for b in promotions_module.compute_promotions(conn, as_of=as_of)
+               if b.get("alert_tier") == "overdue"]
+    lines = []
+    if urgent:
+        names = ", ".join(b["name"] for b in urgent[:4])
+        more = f" and {len(urgent) - 4} more" if len(urgent) > 4 else ""
+        lines.append(f"{len(urgent)} batch(es) are PAST their expiry date: {names}{more}. "
+                      "Mark them as wasted or discount them immediately.")
+    if waste:
+        total_val = sum(w["value_lost"] for w in waste)
+        top = waste[0]
+        lines.append(
+            f"Historical waste total: LKR {total_val:,.2f}. "
+            f"Worst item: {top['name_en']} ({top['qty']:.0f} units wasted, "
+            f"LKR {top['value_lost']:,.2f} lost)."
+        )
+    if not lines:
+        return "No waste or overdue stock has been recorded. Great job keeping stock fresh!"
+    return " ".join(lines)
+
+
+def _answer_customers(conn: sqlite3.Connection) -> str:
+    """'Who owes me money?' - outstanding credit customer balances."""
+    from . import reports as reports_module
+    credit = reports_module.credit_outstanding_summary(conn)
+    if not credit:
+        return "No customers have an outstanding credit balance right now. All accounts are settled."
+    total_owed = sum(c["credit_balance"] for c in credit)
+    shown = credit[:5]
+    lines = [f"- {c['name']} ({c['phone']}): LKR {c['credit_balance']:,.2f} outstanding" for c in shown]
+    more = f"\n...and {len(credit) - 5} more customer(s) also owe money." if len(credit) > 5 else ""
+    return (
+        f"LKR {total_owed:,.2f} total is outstanding across {len(credit)} credit customer(s):\n"
+        + "\n".join(lines) + more
+        + "\n\nUse the Customers screen to record payments."
+    )
+
+
 def answer_question(conn: sqlite3.Connection, question: str, as_of: date | None = None) -> dict:
     """Answer a free-text question typed (or read aloud and typed by staff)
     by the shop owner, in plain, simple language - see this module's
@@ -402,6 +466,12 @@ def answer_question(conn: sqlite3.Connection, question: str, as_of: date | None 
         text = _answer_promotion(conn, as_of)
     elif intent == "sales_today":
         text = _answer_sales_today(conn, as_of)
+    elif intent == "profit":
+        text = _answer_profit(conn, as_of)
+    elif intent == "waste":
+        text = _answer_waste(conn, as_of)
+    elif intent == "customers":
+        text = _answer_customers(conn)
     elif intent == "greeting":
         text = _answer_greeting()
     elif intent == "thanks":

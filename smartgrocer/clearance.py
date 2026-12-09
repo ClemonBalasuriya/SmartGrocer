@@ -210,7 +210,8 @@ def detect_slow_movers(conn: sqlite3.Connection, as_of: date | None = None,
 def match_bundle_partner(conn: sqlite3.Connection, slow_product_id: int, as_of: date | None = None,
                           recent_window: int = RECENT_WINDOW_DEFAULT,
                           baseline_window: int = BASELINE_WINDOW_DEFAULT,
-                          min_lift: float = 1.05, min_support: float = 0.02) -> dict | None:
+                          min_lift: float = 1.05, min_support: float = 0.002,
+                          precomputed_pairs: list | None = None) -> dict | None:
     """Best real fast-moving bundle partner for one slow mover: among
     products with REAL co-purchase evidence against it (association.py's
     own pairwise lift, not a reimplementation), picks the one with the
@@ -219,9 +220,47 @@ def match_bundle_partner(conn: sqlite3.Connection, slow_product_id: int, as_of: 
     proposed on co-purchase strength alone without the slow mover actually
     having a fast-selling partner to lean on. Returns None if no such
     partner exists in the real data - an honest "no bundle candidate"
-    result, never a forced one."""
+    result, never a forced one.
+
+    precomputed_pairs: optional, pass association.export_adjacency_pairs_
+    for_products()'s own output in directly when calling this for MANY slow
+    movers in a row (e.g. a batch clearance report, or this module's own
+    research evaluation) - even the targeted per-product mining below
+    re-scans every basket on each call, so without this it is redone once
+    per slow mover, needlessly repeating work the batch version does once
+    for all of them together. Passing the same precomputed list in skips
+    that, with no change to the result for any single call. Left as None
+    (default), each call mines its own targeted pairs via
+    association.export_adjacency_pairs_for_product(), scoped to just this
+    slow_product_id (cheap - see that function's docstring for why this is
+    NOT the same as calling association.export_adjacency_pairs() itself,
+    which re-mines the WHOLE catalog's pairwise graph and is only fast at
+    its own 2% default).
+
+    min_support default changed 0.02 -> 0.002 (26 Nov 2026), deliberately
+    lower than association.py's own 2% default (which stays 2% for
+    Objective 3's main bundle recommendations - NOT changed here). A slow
+    mover is, by definition, low-frequency, so it often cannot individually
+    clear a 2% basket-frequency bar at all, regardless of how strong its
+    co-purchase signal with a partner is - at 2%/1% this function matched
+    0 of 559 real slow movers to any partner on the real Pack & Save data.
+    A controlled experiment (Research Section/Analysis/
+    threshold_experiment.py) swept min_support from 0.02 down to 0.0002 and
+    checked every match found against revenue_options()'s real profit
+    logic: 0.002 (~207 real basket co-occurrences at this dataset's size)
+    is the lowest threshold tested where matches were still both plentiful
+    (9 on this data) AND well-supported (mean lift 3.36, the same order as
+    Objective 3's validated bundles' mean lift of 3.85) - lower thresholds
+    found more matches (up to 210 at 0.0002) but with lift values inflated
+    by small absolute counts (mean lift up to 71.5), which is a known
+    artifact of very low support, not a stronger real pattern. 8 of the 9
+    matches at 0.002 were themselves profit-maximizing (beat discounting
+    and no-action) under even a conservative 10% assumed cross-sell
+    uplift. See that experiment's output for the full comparison table."""
     as_of = as_of or date.today()
-    pairs = association.export_adjacency_pairs(conn, min_support=min_support, min_lift=min_lift)
+    pairs = precomputed_pairs if precomputed_pairs is not None else \
+        association.export_adjacency_pairs_for_product(conn, slow_product_id,
+                                                         min_support=min_support, min_lift=min_lift)
     candidates = [(a, b, lift) for (a, b, lift) in pairs if a == slow_product_id or b == slow_product_id]
     if not candidates:
         return None
