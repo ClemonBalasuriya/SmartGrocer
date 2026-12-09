@@ -132,6 +132,9 @@ class RemoteConnection:
             error = result.get("error", "could not connect to the Main Till")
             if error == "wrong_pairing_code":
                 error = "That pairing code was rejected - check it against the Main Till's Network screen."
+            elif error == "too_many_attempts":
+                error = ("Too many wrong pairing codes were tried from this PC. Wait 10 minutes, then enter "
+                         "the code shown on the Main Till's Network screen.")
             raise RemoteError(error)
         self._session_id = result["session_id"]
 

@@ -318,3 +318,125 @@ def test_a_bad_offline_sale_goes_to_review_without_blocking_the_rest():
         assert [e["status"] for e in till.sync_log()][:2] == ["synced", "review"]
     finally:
         server.stop()
+
+
+# --------------------------------------------------------------------------- #
+# PINs and login lockout
+# --------------------------------------------------------------------------- #
+
+from smartgrocer import reports, staff  # noqa: E402
+
+
+def test_init_db_hashes_every_plaintext_pin_and_flags_defaults():
+    conn, _ = _empty_db()
+    conn.execute("UPDATE staff SET pin='4826', must_change_pin=0 WHERE id=2")  # an old plain-text, non-default PIN
+    conn.commit()
+    db.init_db(conn)  # what every app start runs
+    rows = conn.execute("SELECT id, pin, must_change_pin FROM staff").fetchall()
+    assert all(r["pin"].startswith("pbkdf2_sha256$") for r in rows)
+    flags = {r["id"]: r["must_change_pin"] for r in rows}
+    assert flags[1] == 1          # seeded Admin, default PIN 1234
+    assert flags[2] == 0          # 4826 is not a default PIN
+    assert staff.verify_pin(conn, 2, "4826")
+
+
+def test_five_wrong_pins_lock_the_account_and_a_new_pin_clears_flags():
+    conn, _ = _empty_db()
+    for _ in range(staff.LOCK_AFTER_FAILED_ATTEMPTS):
+        assert not staff.verify_pin(conn, 1, "9999")
+    assert staff.lockout_minutes_left(conn, 1) > 0
+    assert not staff.verify_pin(conn, 1, "1234")  # even the right PIN is refused while locked
+    conn.execute("UPDATE staff SET locked_until='2000-01-01T00:00:00' WHERE id=1")
+    conn.commit()
+    assert staff.verify_pin(conn, 1, "1234")
+    assert staff.needs_pin_change(conn, 1)
+    with pytest.raises(ValueError):
+        staff.update_pin(conn, 1, "0000")   # a default PIN can't be chosen
+    staff.update_pin(conn, 1, "7391")
+    assert not staff.needs_pin_change(conn, 1)
+    successes = conn.execute("SELECT COUNT(*) FROM login_events WHERE staff_id=1 AND success=1").fetchone()[0]
+    failures = conn.execute("SELECT COUNT(*) FROM login_events WHERE staff_id=1 AND success=0").fetchone()[0]
+    assert successes == 1 and failures >= staff.LOCK_AFTER_FAILED_ATTEMPTS
+
+
+# --------------------------------------------------------------------------- #
+# D6 - LAN server
+# --------------------------------------------------------------------------- #
+
+def test_d6_pairing_code_guessing_is_blocked():
+    _, path = _empty_db()
+    server = netserver.NetDBServer(path, pairing_code="123456")
+    server.start(port=18805)
+    try:
+        for guess in range(netserver.MAX_BAD_CODES_PER_ADDRESS):
+            with pytest.raises(netclient.RemoteError):
+                netclient.RemoteConnection("127.0.0.1", server.port, f"{guess:06d}")
+        # Now even the RIGHT code is refused from this address for a while.
+        with pytest.raises(netclient.RemoteError, match="Too many wrong pairing codes"):
+            netclient.RemoteConnection("127.0.0.1", server.port, "123456")
+    finally:
+        server.stop()
+
+
+def test_d6_server_refuses_structure_changing_sql():
+    main, path = _empty_db()
+    server = netserver.NetDBServer(path)
+    server.start(port=18806)
+    try:
+        remote = netclient.RemoteConnection("127.0.0.1", server.port, server.pairing_code)
+        for bad in ("DROP TABLE invoices", "ATTACH DATABASE 'x.db' AS x", "PRAGMA writable_schema=1",
+                    "SELECT * FROM sqlite_master", "CREATE TABLE evil (x)"):
+            with pytest.raises(netclient.RemoteError):
+                remote.execute(bad)
+        assert remote.execute("SELECT COUNT(*) c FROM invoices").fetchone()["c"] == 0  # normal queries still work
+        assert main.execute("SELECT 1 FROM sqlite_master WHERE name='invoices'").fetchone()
+    finally:
+        server.stop()
+
+
+def test_new_pairing_codes_are_six_digits():
+    assert len(netserver.new_pairing_code()) == 6
+
+
+# --------------------------------------------------------------------------- #
+# D7 - backups
+# --------------------------------------------------------------------------- #
+
+def test_d7_backup_includes_sales_still_in_the_wal_file():
+    conn, path = _empty_db()
+    pid = _product(conn, "111", "Rice 1kg", 250, 10)
+    pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)])
+    # conn stays open, so the sale may still be in smartgrocer.db-wal only
+    backup = reports.backup_database(path, Path(tempfile.mkdtemp()))
+    copy = sqlite3.connect(backup)
+    assert copy.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 1
+    copy.close()
+
+
+def test_d7_restore_refuses_a_damaged_backup_and_keeps_a_safety_copy():
+    conn, path = _empty_db()
+    pid = _product(conn, "111", "Rice 1kg", 250, 10)
+    good = reports.backup_database(path, Path(tempfile.mkdtemp()))
+    pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)])
+    bad = Path(tempfile.mkdtemp()) / "bad.db"
+    bad.write_bytes(b"this is not a database")
+    with pytest.raises(ValueError):
+        reports.restore_database(bad, path)
+    assert conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 1  # untouched
+    conn.close()
+    safety = reports.restore_database(good, path)
+    restored = db.get_conn(path)
+    assert restored.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 0
+    assert Path(safety).exists()
+
+
+def test_auto_backup_runs_once_a_day_and_keeps_only_the_newest():
+    _, path = _empty_db()
+    folder = Path(tempfile.mkdtemp())
+    first = reports.auto_backup_if_due(path, folder)
+    assert first is not None
+    assert reports.auto_backup_if_due(path, folder) is None  # not due again yet
+    for i in range(5):
+        reports.auto_backup_if_due(path, folder, every_hours=0, keep=3)
+        import time; time.sleep(1.05)  # distinct timestamps in the file names
+    assert len(list(folder.glob("auto_backup_*.db"))) == 3

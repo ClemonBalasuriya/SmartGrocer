@@ -103,6 +103,22 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_auditlog_at ON audit_log(at);
 
+-- Every login attempt at this shop, successful or not (staff.verify_pin).
+CREATE TABLE IF NOT EXISTS login_events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    staff_id  INTEGER REFERENCES staff(id),
+    at        TEXT NOT NULL,
+    success   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_loginevents_staff ON login_events(staff_id, at);
+
+-- Which numbered schema upgrades this database has had (see _migrate).
+CREATE TABLE IF NOT EXISTS schema_version (
+    version     INTEGER PRIMARY KEY,
+    applied_at  TEXT NOT NULL,
+    note        TEXT
+);
+
 CREATE TABLE IF NOT EXISTS invoices (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     invoice_no     TEXT UNIQUE NOT NULL,
@@ -377,6 +393,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE staff ADD COLUMN email TEXT")
     if "phone" not in staff_cols:
         conn.execute("ALTER TABLE staff ADD COLUMN phone TEXT")
+    if "failed_attempts" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0")
+    if "locked_until" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN locked_until TEXT")
+    if "must_change_pin" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0")
     supplier_cols = {r["name"] for r in conn.execute("PRAGMA table_info(suppliers)")}
     if "payable_balance" not in supplier_cols:
         conn.execute("ALTER TABLE suppliers ADD COLUMN payable_balance REAL NOT NULL DEFAULT 0")
@@ -407,6 +429,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # price, so there's nothing to doubt about rows that predate it.
         conn.execute("ALTER TABLE products ADD COLUMN price_verified INTEGER NOT NULL DEFAULT 1")
     conn.commit()
+
+
+SCHEMA_VERSION = 2  # 1 = everything before Dec 2026; 2 = core-hardening
+
+
+def _record_schema_version(conn: sqlite3.Connection, version: int, note: str) -> None:
+    from datetime import datetime
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at, note) VALUES (?,?,?)",
+        (version, datetime.now().isoformat(timespec="seconds"), note),
+    )
+    conn.commit()
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT MAX(version) v FROM schema_version").fetchone()
+    return row["v"] or 1
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -442,6 +481,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT COUNT(*) c FROM shop_settings").fetchone()["c"] == 0:
         conn.execute("INSERT INTO shop_settings (id, default_credit_limit) VALUES (1, 0)")
     conn.commit()
+    # Hash any PIN still stored as plain text (the seeded defaults above, or
+    # an older database) and flag weak ones for a change at next login.
+    from . import staff as staff_module  # local import: staff never imports db
+    staff_module.hash_plaintext_pins(conn)
+    _record_schema_version(conn, SCHEMA_VERSION, "core-hardening: uuid, login lockout, hashed PINs")
 
 
 def reset_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:

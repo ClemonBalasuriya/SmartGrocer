@@ -200,16 +200,108 @@ def export_csv(rows: list[dict], out_path: str | Path) -> str:
     return str(out_path)
 
 
-def backup_database(db_path: str | Path, backup_dir: str | Path) -> str:
+def _verify_sqlite_file(path: str | Path) -> None:
+    """Raise ValueError unless `path` is a readable, uncorrupted SmartGrocer database."""
+    try:
+        check = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+        try:
+            result = check.execute("PRAGMA integrity_check").fetchone()[0]
+            has_invoices = check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='invoices'"
+            ).fetchone()
+        finally:
+            check.close()
+    except sqlite3.DatabaseError as e:
+        raise ValueError(f"{Path(path).name} is not a readable database ({e}).") from e
+    if result != "ok":
+        raise ValueError(f"{Path(path).name} failed its integrity check: {result}")
+    if not has_invoices:
+        raise ValueError(f"{Path(path).name} is not a SmartGrocer database.")
+
+
+def backup_database(db_path: str | Path, backup_dir: str | Path, prefix: str = "smartgrocer_backup") -> str:
+    """Make a consistent copy of the live database and check it.
+
+    Uses SQLite's online backup API rather than copying the file: with WAL
+    mode the most recent sales can still be sitting in the separate -wal
+    file, so a plain file copy can silently miss them. The backup API reads
+    through SQLite itself and includes everything committed so far, even
+    while tills keep selling. The finished copy is integrity-checked; a bad
+    copy is deleted and an error raised, so a "successful" backup is always
+    one that can actually be restored."""
     db_path = Path(db_path)
     backup_dir = Path(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest = backup_dir / f"smartgrocer_backup_{stamp}.db"
-    shutil.copy2(db_path, dest)
+    dest = backup_dir / f"{prefix}_{stamp}.db"
+    src = sqlite3.connect(str(db_path))
+    dst = sqlite3.connect(str(dest))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    try:
+        _verify_sqlite_file(dest)
+    except ValueError:
+        dest.unlink(missing_ok=True)
+        raise
     return str(dest)
 
 
+AUTO_BACKUP_PREFIX = "auto_backup"
+
+
+def auto_backup_if_due(db_path: str | Path, backup_dir: str | Path, *, every_hours: int = 24,
+                       keep: int = 30) -> str | None:
+    """Daily automatic backup (gui/app.py calls this at start-up and every
+    few hours). Does nothing if the newest automatic backup is younger than
+    `every_hours`; keeps only the newest `keep` automatic backups so the
+    folder doesn't grow forever. Manual backups are never deleted.
+    Returns the new backup's path, or None if none was due."""
+    backup_dir = Path(backup_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(backup_dir.glob(f"{AUTO_BACKUP_PREFIX}_*.db"))
+    if existing:
+        age_hours = (datetime.now().timestamp() - existing[-1].stat().st_mtime) / 3600
+        if age_hours < every_hours:
+            return None
+    path = backup_database(db_path, backup_dir, prefix=AUTO_BACKUP_PREFIX)
+    for old in sorted(backup_dir.glob(f"{AUTO_BACKUP_PREFIX}_*.db"))[:-keep]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return path
+
+
+def last_backup_time(backup_dir: str | Path) -> datetime | None:
+    files = list(Path(backup_dir).glob("*.db")) if Path(backup_dir).exists() else []
+    if not files:
+        return None
+    return datetime.fromtimestamp(max(f.stat().st_mtime for f in files))
+
+
 def restore_database(backup_file: str | Path, db_path: str | Path) -> str:
-    shutil.copy2(Path(backup_file), Path(db_path))
-    return str(db_path)
+    """Replace the database's contents with a backup's - safely.
+
+    1. The backup is integrity-checked first; a damaged backup is refused.
+    2. The current database is backed up first (pre_restore_...), so a
+       restore can itself be undone.
+    3. The contents are written through SQLite's backup API, not by
+       overwriting the file, so the -wal file and any open connection stay
+       consistent. Close the app on every other till before restoring.
+    Returns the path of the safety copy of the database that was replaced."""
+    backup_file = Path(backup_file)
+    db_path = Path(db_path)
+    _verify_sqlite_file(backup_file)
+    safety = backup_database(db_path, db_path.parent / "pre_restore", prefix="pre_restore") if db_path.exists() else ""
+    src = sqlite3.connect(str(backup_file))
+    dst = sqlite3.connect(str(db_path))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    _verify_sqlite_file(db_path)
+    return safety

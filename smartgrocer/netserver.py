@@ -72,6 +72,39 @@ _SESSION_IDLE_TIMEOUT_SECONDS = 3600
 # Till's app is restarted, which a random port every launch would break.
 DEFAULT_PORT = 8790
 
+# Pairing-code guessing protection (core-hardening, Dec 2026). A 4-digit
+# code has only 10,000 possibilities, so without a limit any device on the
+# shop Wi-Fi could try them all in minutes. After MAX_BAD_CODES wrong codes
+# from one address within BAD_CODE_WINDOW, that address is refused for
+# BLOCK_SECONDS; a global cap also stops one attacker using many addresses.
+MAX_BAD_CODES_PER_ADDRESS = 5
+MAX_BAD_CODES_TOTAL = 20
+BAD_CODE_WINDOW_SECONDS = 600
+BLOCK_SECONDS = 600
+
+# Statements a till may run. The SQL text always comes from this codebase,
+# but the server can't verify that, so it refuses anything that could
+# change the database's structure, attach another file, or change settings.
+_ALLOWED_FIRST_WORDS = ("SELECT", "INSERT", "UPDATE", "DELETE", "WITH")
+_FORBIDDEN_WORDS = ("ATTACH", "DETACH", "PRAGMA", "DROP", "ALTER", "CREATE", "VACUUM",
+                    "LOAD_EXTENSION", "REINDEX", "SQLITE_MASTER", "SQLITE_SCHEMA")
+
+
+def _sql_allowed(sql: str) -> bool:
+    text = " ".join(str(sql).upper().split())
+    if not text.startswith(_ALLOWED_FIRST_WORDS):
+        return False
+    padded = f" {text.replace('(', ' ').replace(')', ' ').replace(',', ' ').replace(';', ' ; ')} "
+    if any(f" {w} " in padded for w in _FORBIDDEN_WORDS):
+        return False
+    return ";" not in text.rstrip("; ")  # one statement per request
+
+
+def new_pairing_code() -> str:
+    """6 digits for new setups (1,000,000 possibilities, with the attempt
+    limit above). Existing 4-digit codes saved on tills keep working."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
 
 class _Session:
     def __init__(self, conn: sqlite3.Connection):
@@ -90,7 +123,10 @@ class NetDBServer:
         # Till's app being restarted - without this, every restart would
         # hand out a new code and every already-configured Cashier Till
         # would need to be re-paired by hand before it could reconnect.
-        self.pairing_code = pairing_code or f"{secrets.randbelow(10000):04d}"
+        self.pairing_code = pairing_code or new_pairing_code()
+        self._bad_codes: dict[str, list[float]] = {}   # client address -> times of wrong codes
+        self._blocked_until: dict[str, float] = {}
+        self._bad_lock = threading.Lock()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._sessions: dict[str, _Session] = {}
@@ -150,6 +186,8 @@ class NetDBServer:
                 if handler is None:
                     self.send_error(404)
                     return
+                if self.path == "/connect":
+                    payload = dict(payload, _client=self.client_address[0])
                 try:
                     self._send_json(200, handler(payload))
                 except Exception as e:  # a bug here shouldn't take the whole server (or the Main Till) down
@@ -213,8 +251,30 @@ class NetDBServer:
     def _handle_ping(self, payload: dict) -> dict:
         return {"ok": True}
 
+    def _pairing_blocked(self, client: str) -> bool:
+        now = time.time()
+        with self._bad_lock:
+            if self._blocked_until.get(client, 0) > now or self._blocked_until.get("*", 0) > now:
+                return True
+        return False
+
+    def _record_bad_code(self, client: str) -> None:
+        now = time.time()
+        with self._bad_lock:
+            for key, limit in ((client, MAX_BAD_CODES_PER_ADDRESS), ("*", MAX_BAD_CODES_TOTAL)):
+                times = [t for t in self._bad_codes.get(key, []) if t > now - BAD_CODE_WINDOW_SECONDS]
+                times.append(now)
+                self._bad_codes[key] = times
+                if len(times) >= limit:
+                    self._blocked_until[key] = now + BLOCK_SECONDS
+                    self._bad_codes[key] = []
+
     def _handle_connect(self, payload: dict) -> dict:
-        if payload.get("code") != self.pairing_code:
+        client = str(payload.get("_client", "?"))
+        if self._pairing_blocked(client):
+            return {"ok": False, "error": "too_many_attempts"}
+        if not secrets.compare_digest(str(payload.get("code", "")), str(self.pairing_code)):
+            self._record_bad_code(client)
             return {"ok": False, "error": "wrong_pairing_code"}
         conn = db_module.get_conn(self.db_path, check_same_thread=False)
         session_id = uuid.uuid4().hex
@@ -227,6 +287,8 @@ class NetDBServer:
         sql = payload.get("sql", "")
         params = payload.get("params") or []
         fetch = payload.get("fetch", "none")
+        if not _sql_allowed(sql):
+            return {"ok": False, "error": "statement_not_allowed", "kind": "sqlite"}
         with sess.lock:
             try:
                 cur = sess.conn.execute(sql, params)
@@ -243,6 +305,8 @@ class NetDBServer:
         sess = self._require_session(payload.get("session_id"))
         sql = payload.get("sql", "")
         seq_of_params = payload.get("seq_of_params") or []
+        if not _sql_allowed(sql):
+            return {"ok": False, "error": "statement_not_allowed", "kind": "sqlite"}
         with sess.lock:
             try:
                 cur = sess.conn.executemany(sql, seq_of_params)

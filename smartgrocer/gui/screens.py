@@ -5,6 +5,7 @@ for the testing caveat on this GUI layer.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import tkinter as tk
 from datetime import date
@@ -4834,8 +4835,13 @@ class ReportsScreen(BaseScreen):
         messagebox.showinfo("Exported", f"Saved to {path}")
 
     def backup(self):
-        path = reports.backup_database(db_module.DEFAULT_DB_PATH, db_module.ensure_output_dir() / "backups")
-        messagebox.showinfo("Backup complete", f"Saved to {path}")
+        try:
+            path = reports.backup_database(self.app.db_path, db_module.ensure_output_dir() / "backups")
+        except (OSError, ValueError, sqlite3.Error) as e:
+            messagebox.showerror("Backup failed", f"The backup could not be made: {e}")
+            return
+        messagebox.showinfo("Backup complete", f"Saved and checked:\n{path}\n\n"
+                            "Copy the backups folder to a USB drive or cloud folder regularly.")
 
 
 # --------------------------------------------------------------------------- #
