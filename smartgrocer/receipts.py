@@ -25,7 +25,9 @@ SHOP_TAGLINE = "by Balasuriya Group"
 RECEIPT_WIDTH = 40
 
 
-def build_receipt_text(conn: sqlite3.Connection, invoice_id: int) -> str:
+def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: bool = False) -> str:
+    """duplicate=True marks a reprint ("DUPLICATE COPY") so a second copy
+    of a receipt can't be passed off as a new sale."""
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
     if inv is None:
         raise ValueError(f"Unknown invoice_id {invoice_id}")
@@ -50,6 +52,10 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int) -> str:
         f"Customer: {inv['customer_name']}",
         "-" * w,
     ]
+    if duplicate:
+        lines.insert(3, "*** DUPLICATE COPY ***".center(w))
+    if inv["voided"]:
+        lines.insert(3, "*** VOIDED ***".center(w))
     for it in items:
         name = it["name_en"][:22]
         lines.append(f"{name:<22}{it['qty']:>5g} x{it['unit_price']:>7.2f}")
@@ -64,9 +70,22 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int) -> str:
         lines.append(f"{p['method'].capitalize():<28}{p['amount']:>10.2f}")
     if inv["balance"] > 0.01:
         lines.append(f"{'Change':<28}{inv['balance']:>10.2f}")
+    tax_lines = _tax_summary_lines(conn, invoice_id, w)
+    if tax_lines:
+        lines.append("-" * w)
+        lines.extend(tax_lines)
     lines.append("=" * w)
     lines.append("Thank you for shopping with us!".center(w))
     return "\n".join(lines)
+
+
+def _tax_summary_lines(conn, invoice_id: int, w: int) -> list[str]:
+    """VAT lines for a VAT-registered shop (see tax.py); nothing otherwise."""
+    try:
+        from . import tax
+        return tax.receipt_lines(conn, invoice_id, w)
+    except Exception:
+        return []
 
 
 def save_receipt(conn: sqlite3.Connection, invoice_id: int) -> Path:

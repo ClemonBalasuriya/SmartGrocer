@@ -152,6 +152,14 @@ CREATE TABLE IF NOT EXISTS credit_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_creditnotes_invoice ON credit_notes(invoice_id);
 
+-- Extra barcodes for a product (Phase 8) - its main code stays in products.code.
+CREATE TABLE IF NOT EXISTS product_barcodes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    barcode     TEXT UNIQUE NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_productbarcodes_product ON product_barcodes(product_id);
+
 -- Which numbered schema upgrades this database has had (see _migrate).
 CREATE TABLE IF NOT EXISTS schema_version (
     version     INTEGER PRIMARY KEY,
@@ -481,6 +489,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
                FROM stock_batches WHERE qty_remaining <> 0"""
         )
     conn.executescript(ledger.TRIGGERS_SQL)
+    # Phase 8 - expenses and purchase documents keep their own schema.
+    from . import expenses, purchases
+    expenses.ensure_schema(conn)
+    purchases.ensure_schema(conn)
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version

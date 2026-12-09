@@ -109,3 +109,113 @@ def test_each_return_gets_a_numbered_credit_note():
     assert [n["note_no"] for n in notes] == ["CN0000001", "CN0000002"]
     assert [n["amount"] for n in notes] == [250.0, 250.0]
     assert conn.execute("SELECT COUNT(*) FROM returns WHERE credit_note_id IS NOT NULL").fetchone()[0] == 2
+
+
+# --------------------------------------------------------------------------- #
+# Phase 8 - expenses, write-offs, corrections, deliveries, barcodes, permissions, printing
+# --------------------------------------------------------------------------- #
+
+from smartgrocer import cash_drawer, expenses, inventory, permissions, printing, purchases, receipts, staff  # noqa: E402
+
+
+def test_expenses_are_recorded_cancelled_not_deleted_and_lower_drawer_cash():
+    conn, _ = _empty_db()
+    rice = _product(conn, "111", "Rice", 250, 10)
+    session_id = cash_drawer.open_session(conn, 1, 1000)
+    pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=2)])
+    e1 = expenses.add_expense(conn, category="Transport", amount=300, description="three-wheeler", paid_from="cash_drawer", staff_id=1)
+    expenses.add_expense(conn, category="Electricity", amount=4500, paid_from="bank", staff_id=1)
+    session = conn.execute("SELECT * FROM cash_sessions WHERE id=?", (session_id,)).fetchone()
+    assert cash_drawer.expected_cash(conn, session) == 1000 + 500 - 300
+    expenses.void_expense(conn, e1, staff_id=1, reason="entered twice")
+    assert cash_drawer.expected_cash(conn, session) == 1500
+    today = __import__("datetime").date.today().isoformat()
+    assert expenses.total(conn, today, "9999-12-31") == 4500
+    assert conn.execute("SELECT COUNT(*) FROM expenses").fetchone()[0] == 2  # cancelled one kept
+    with pytest.raises(ValueError):
+        expenses.add_expense(conn, category="Transport", amount=-5)
+
+
+def test_write_off_records_waste_at_cost_and_in_the_ledger():
+    conn, _ = _empty_db()
+    milk = _product(conn, "555", "Milk 1L", 400, 6, cost=300)
+    lost = inventory.write_off(conn, milk, 2, "expired", note="fridge failed", staff_id=1)
+    assert lost == 600 and pos.get_stock_on_hand(conn, milk) == 4
+    assert conn.execute("SELECT SUM(value_lost) FROM waste_events").fetchone()[0] == 600
+    assert conn.execute("SELECT reason FROM stock_movements ORDER BY id DESC LIMIT 1").fetchone()[0] == "waste"
+    with pytest.raises(ValueError):
+        inventory.write_off(conn, milk, 10, "damaged")
+    assert ledger.reconcile(conn) == []
+
+
+def test_stock_correction_needs_a_reason_and_goes_both_ways():
+    conn, _ = _empty_db()
+    soap = _product(conn, "777", "Soap", 120, 10)
+    with pytest.raises(ValueError):
+        inventory.adjust_stock(conn, soap, 3, reason="")
+    inventory.adjust_stock(conn, soap, 3, reason="found in back store", staff_id=1)
+    inventory.adjust_stock(conn, soap, -5, reason="typed 15 instead of 10", staff_id=1)
+    assert pos.get_stock_on_hand(conn, soap) == 8
+    assert ledger.reconcile(conn) == []
+
+
+def test_delivery_creates_one_grn_with_batches_and_correct_payable():
+    conn, _ = _empty_db()
+    sid = suppliers.add_supplier(conn, "Lanka Foods")
+    rice = _product(conn, "111", "Rice", 250, 0)
+    dhal = _product(conn, "222", "Dhal", 150, 0)
+    pid = purchases.receive_purchase(conn, supplier_id=sid, supplier_invoice_no="LF-889", payment_method="credit",
+                                     staff_id=1, lines=[{"product_id": rice, "qty": 20, "cost_price": 200},
+                                                        {"product_id": dhal, "qty": 10, "cost_price": 120,
+                                                         "expiry_date": "2027-06-30"}])
+    p = conn.execute("SELECT * FROM purchases WHERE id=?", (pid,)).fetchone()
+    assert p["grn_no"] == "GRN0000001" and p["total"] == 5200
+    assert conn.execute("SELECT payable_balance FROM suppliers WHERE id=?", (sid,)).fetchone()[0] == 5200
+    assert pos.get_stock_on_hand(conn, rice) == 20 and pos.get_stock_on_hand(conn, dhal) == 10
+    assert conn.execute("SELECT COUNT(*) FROM purchase_items WHERE batch_id IS NOT NULL").fetchone()[0] == 2
+    pid2 = purchases.receive_purchase(conn, supplier_id=sid, payment_method="cheque", cheque_number="00123",
+                                      cheque_date="2026-12-31", lines=[{"product_id": rice, "qty": 5, "cost_price": 210}])
+    assert conn.execute("SELECT COUNT(*) FROM supplier_payments WHERE method='cheque'").fetchone()[0] == 1
+    assert conn.execute("SELECT grn_no FROM purchases WHERE id=?", (pid2,)).fetchone()[0] == "GRN0000002"
+    assert len(purchases.cost_history(conn, rice)) == 2
+
+
+def test_extra_barcode_finds_the_product_and_cannot_be_reused():
+    conn, _ = _empty_db()
+    rice = _product(conn, "4790001", "Rice", 250, 5)
+    _product(conn, "4790002", "Dhal", 150, 5)
+    pos.add_barcode(conn, rice, "8901234567890")
+    assert pos.get_product_by_code(conn, "8901234567890")["id"] == rice
+    with pytest.raises(ValueError):
+        pos.add_barcode(conn, rice, "4790002")  # another product's main code
+    with pytest.raises(ValueError):
+        pos.add_barcode(conn, rice, "8901234567890")
+
+
+def test_permissions_and_manager_approval():
+    conn, _ = _empty_db()
+    cashier = staff.add_staff(conn, "Kamal", "cashier", "5821")
+    admin = staff.add_staff(conn, "Nimal", "admin", "7710")
+    assert not permissions.can(conn, cashier, "sale.void")
+    assert permissions.can(conn, admin, "sale.void")
+    assert not permissions.can(conn, admin, "backup.restore")
+    with pytest.raises(permissions.PermissionDenied):
+        permissions.require(conn, cashier, "sale.discount")
+    assert not permissions.approve(conn, manager_id=admin, pin="0001", permission="sale.discount", for_staff_id=cashier)
+    assert permissions.approve(conn, manager_id=admin, pin="7710", permission="sale.discount", for_staff_id=cashier)
+    assert not permissions.approve(conn, manager_id=cashier, pin="5821", permission="sale.discount", for_staff_id=cashier)
+    assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='approval.sale.discount'").fetchone()[0] == 1
+
+
+def test_escpos_receipt_bytes_have_init_drawer_kick_and_cut():
+    conn, path = _empty_db()
+    rice = _product(conn, "111", "Rice", 250, 5)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)])
+    text = receipts.build_receipt_text(conn, sale.invoice_id, duplicate=True)
+    assert "DUPLICATE COPY" in text
+    data = printing.receipt_bytes(text, open_drawer=True)
+    assert data.startswith(printing.INIT + printing.DRAWER_KICK)
+    assert data.endswith(printing.FEED_AND_CUT)
+    out = Path(tempfile.mkdtemp()) / "r.bin"
+    printing.send(data, {**printing.DEFAULT_CONFIG, "mode": "file", "file_path": str(out)})
+    assert out.read_bytes() == data

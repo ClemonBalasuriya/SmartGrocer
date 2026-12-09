@@ -2811,10 +2811,9 @@ class POSScreen(BaseScreen):
         # left over from an Admin session, so this is a backstop, not the
         # main gate.
         if manual_discount > 0 and not self._is_admin():
-            messagebox.showwarning(
-                "Admin required", "Only Admin/Owner can apply a discount at checkout (sidebar login)."
-            )
-            return
+            if not ask_manager_approval(self, self.conn, "sale.discount", for_staff_id=self.app.current_staff_id,
+                                        details=f"discount LKR {manual_discount:,.2f}"):
+                return
         if manual_discount > net_total + 1e-6:
             messagebox.showerror("Invalid discount", "Discount can't be more than the sale's total.")
             return
@@ -2870,6 +2869,8 @@ class POSScreen(BaseScreen):
             receipt_path = receipts_module.save_receipt(self.conn, result.invoice_id)
         except Exception:
             receipt_path = None
+        if printing_module.is_configured():
+            print_receipt_for(self, self.conn, result.invoice_id)
         self._show_sale_complete(result, manual_discount, payment_choice, receipt_path)
         self.clear_cart()
         tree_clear(self.results_tree)
@@ -3115,6 +3116,10 @@ class POSScreen(BaseScreen):
             if qty <= 0 or qty > item["returnable_qty"] + 1e-6:
                 messagebox.showerror("Invalid quantity", f"Max returnable is {item['returnable_qty']:.2f}.")
                 return
+            if not self._is_admin() and not ask_manager_approval(
+                    dialog, self.conn, "sale.return", for_staff_id=self.app.current_staff_id,
+                    details=f"return on invoice {inv_var.get().strip()}"):
+                return
             try:
                 refund = pos.return_items(
                     self.conn, state["invoice_id"], [(item["product_id"], item["batch_id"], qty)],
@@ -3159,13 +3164,8 @@ class POSScreen(BaseScreen):
             if not inv:
                 messagebox.showerror("Not found", "No invoice with that number.")
                 return
-            try:
-                path = receipts_module.save_receipt(self.conn, inv["id"])
-                receipts_module.open_for_printing(path)
-            except Exception as e:
-                messagebox.showerror("Couldn't print", str(e))
-                return
-            messagebox.showinfo("Reprinted", f"Receipt reopened for printing.\nSaved to {path}")
+            print_receipt_for(dialog, self.conn, inv["id"], duplicate=True)
+            messagebox.showinfo("Reprinted", "Duplicate receipt sent for printing.")
             dialog.destroy()
 
         entry.bind("<Return>", lambda e: do_reprint())
@@ -3179,8 +3179,9 @@ class POSScreen(BaseScreen):
         can't itself be undone - so it's Owner-only and needs a reason
         typed in, logged to the audit trail like every other Owner-only
         action in this app."""
-        if not self._is_owner():
-            messagebox.showwarning("Owner required", "Only the Owner can void a completed sale (sidebar login).")
+        if not self._is_owner() and not ask_manager_approval(
+                self, self.conn, "sale.void", for_staff_id=self.app.current_staff_id,
+                details="open void dialog", owner_only=True):
             return
 
         dialog = ctk.CTkToplevel(self)
@@ -3314,6 +3315,15 @@ class InventoryScreen(BaseScreen):
             btn_row, "Stock Take", self.open_stock_take_dialog, kind="secondary",
         )
         self.stock_take_btn.pack(side="left", padx=8)
+
+        btn_row2 = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row2.pack(fill="x", padx=12, pady=(6, 0))
+        styled_button(btn_row2, "Receive Delivery (GRN)", lambda: open_delivery_dialog(self),
+                      kind="primary").pack(side="left")
+        styled_button(btn_row2, "Write Off / Correct Stock", self._open_write_off_for_selected,
+                      kind="danger").pack(side="left", padx=8)
+        styled_button(btn_row2, "Extra Barcodes", self._open_barcodes_for_selected,
+                      kind="secondary").pack(side="left", padx=8)
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
@@ -3452,6 +3462,29 @@ class InventoryScreen(BaseScreen):
             messagebox.showerror("Import failed", str(exc))
 
         run_in_background(self, work, done, on_error)
+
+    def _selected_product_id_or_warn(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("No item selected", "Select an item in the list first.")
+            return None
+        return int(sel[0])
+
+    def _open_write_off_for_selected(self):
+        if not self.app.logged_in:
+            messagebox.showwarning("Not logged in", "Log in first.")
+            return
+        product_id = self._selected_product_id_or_warn()
+        if product_id is not None:
+            open_write_off_dialog(self, product_id)
+
+    def _open_barcodes_for_selected(self):
+        if not self._is_admin():
+            messagebox.showwarning("Admin required", "Log in as Admin or Owner to change barcodes.")
+            return
+        product_id = self._selected_product_id_or_warn()
+        if product_id is not None:
+            open_barcodes_dialog(self, product_id)
 
     def open_edit_product_dialog(self):
         if not self._is_admin():
@@ -6090,6 +6123,8 @@ class NetworkScreen(BaseScreen):
         self.disconnect_btn = styled_button(btn_row, "Disconnect (Use This PC's Own Data)",
                                              self.disconnect, kind="danger")
         self.disconnect_btn.pack(side="left", padx=8)
+        styled_button(btn_row, "Receipt Printer", lambda: open_printer_settings_dialog(self),
+                      kind="secondary").pack(side="left", padx=8)
 
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))
@@ -6511,3 +6546,433 @@ def _show_sync_review(parent, conn) -> None:
         "They are kept safely on this till. Check them with the Owner:\n\n" + "\n".join(lines) + more,
         parent=parent,
     )
+
+
+# =========================================================================== #
+# Phase 8 (Dec 2026): manager approval, expenses, stock corrections,
+# extra barcodes, multi-item deliveries, receipt printer.
+# The business rules live in permissions.py, expenses.py, inventory.py,
+# purchases.py and printing.py - these are only the windows around them.
+# =========================================================================== #
+
+from .. import expenses as expenses_module  # noqa: E402
+from .. import inventory as inventory_module  # noqa: E402
+from .. import permissions as permissions_module  # noqa: E402
+from .. import printing as printing_module  # noqa: E402
+from .. import purchases as purchases_module  # noqa: E402
+
+
+def ask_manager_approval(parent, conn, permission: str, *, for_staff_id, details: str = "",
+                         owner_only: bool = False) -> bool:
+    """Modal 'Manager approval' box: an Admin (or the Owner, if owner_only)
+    picks their name and types their PIN. Returns True if approved. The
+    approval is written to the Activity Log by permissions.approve."""
+    managers = [m for m in permissions_module.managers(conn) if not owner_only or m["role"] == "owner"]
+    if not managers:
+        messagebox.showerror("No manager account", "There is no active Admin/Owner account to approve this.")
+        return False
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Manager approval")
+    fit_dialog(dialog, 360, 260)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    who = "the Owner" if owner_only else "an Admin or the Owner"
+    ctk.CTkLabel(dialog, text=f"This needs approval from {who}.", text_color=theme.TEXT_DARK,
+                 font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=16, pady=(16, 6))
+    names = [f"{m['name']} ({m['role']})" for m in managers]
+    who_var = tk.StringVar(value=names[0])
+    ctk.CTkOptionMenu(dialog, values=names, variable=who_var, width=300).pack(padx=16)
+    ctk.CTkLabel(dialog, text="Their PIN:", text_color=theme.TEXT_DARK).pack(anchor="w", padx=16, pady=(10, 0))
+    pin_var = tk.StringVar()
+    pin_entry = ctk.CTkEntry(dialog, textvariable=pin_var, width=300, show="●")
+    pin_entry.pack(padx=16)
+    pin_entry.focus_set()
+    result = {"ok": False}
+
+    def submit():
+        manager = managers[names.index(who_var.get())]
+        minutes = staff_module.lockout_minutes_left(conn, manager["id"])
+        if minutes:
+            messagebox.showerror("Account Locked", f"{manager['name']}'s account is locked for {minutes} more minute(s).",
+                                 parent=dialog)
+            return
+        if permissions_module.approve(conn, manager_id=manager["id"], pin=pin_var.get().strip(),
+                                      permission=permission, for_staff_id=for_staff_id, details=details):
+            result["ok"] = True
+            dialog.destroy()
+        else:
+            messagebox.showerror("Not approved", "Wrong PIN, or that person can't approve this.", parent=dialog)
+            pin_var.set("")
+
+    dialog.bind("<Return>", lambda e: submit())
+    styled_button(dialog, "Approve", submit, kind="primary").pack(pady=14)
+    dialog.wait_window()
+    return result["ok"]
+
+
+def print_receipt_for(parent, conn, invoice_id: int, *, duplicate: bool = False) -> None:
+    """Print on the thermal printer if one is set up; otherwise open the text
+    receipt for printing (the old behaviour). Never raises."""
+    try:
+        if printing_module.is_configured():
+            printing_module.print_invoice(conn, invoice_id, duplicate=duplicate)
+            return
+        path = receipts_module.save_receipt(conn, invoice_id)
+        if duplicate:
+            path.write_text(receipts_module.build_receipt_text(conn, invoice_id, duplicate=True), encoding="utf-8")
+        receipts_module.open_for_printing(path)
+    except Exception as e:  # printer off, out of paper, not set up...
+        messagebox.showwarning("Receipt not printed",
+                               f"The sale is saved, but the receipt didn't print: {e}\n\n"
+                               "Check the printer, then use Reprint.", parent=parent)
+
+
+def open_printer_settings_dialog(parent) -> None:
+    config = printing_module.load_config()
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Receipt Printer")
+    fit_dialog(dialog, 420, 520)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+    body.pack(fill="both", expand=True)
+    modes = {"No thermal printer (open receipt to print)": "none", "Printer installed in Windows": "windows",
+             "Network / Wi-Fi printer (IP address)": "network"}
+    mode_label = next((k for k, v in modes.items() if v == config["mode"]), list(modes)[0])
+    ctk.CTkLabel(body, text="How is the receipt printer connected?").pack(anchor="w", padx=16, pady=(14, 0))
+    mode_var = tk.StringVar(value=mode_label)
+    ctk.CTkOptionMenu(body, values=list(modes), variable=mode_var, width=360).pack(padx=16)
+    ctk.CTkLabel(body, text="Windows printer name (exactly as in Settings > Printers):").pack(anchor="w", padx=16, pady=(12, 0))
+    name_var = tk.StringVar(value=config["printer_name"])
+    ctk.CTkEntry(body, textvariable=name_var, width=360).pack(padx=16)
+    ctk.CTkLabel(body, text="Network printer IP address (port 9100):").pack(anchor="w", padx=16, pady=(12, 0))
+    host_var = tk.StringVar(value=config["host"])
+    ctk.CTkEntry(body, textvariable=host_var, width=360).pack(padx=16)
+    drawer_var = tk.BooleanVar(value=bool(config["open_drawer_on_cash"]))
+    ctk.CTkCheckBox(body, text="Open the cash drawer after a cash sale", variable=drawer_var).pack(anchor="w", padx=16, pady=14)
+
+    def current() -> dict:
+        return {"mode": modes[mode_var.get()], "printer_name": name_var.get().strip(),
+                "host": host_var.get().strip(), "open_drawer_on_cash": drawer_var.get()}
+
+    def save():
+        try:
+            printing_module.save_config(current())
+        except ValueError as e:
+            messagebox.showerror("Check the settings", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Saved", "Printer settings saved for this till.", parent=dialog)
+        dialog.destroy()
+
+    def test():
+        cfg = {**printing_module.load_config(), **current()}
+        try:
+            printing_module.send(printing_module.receipt_bytes(
+                "SmartGrocer\nPrinter test\n" + "-" * 32 + "\nIf you can read this, printing works.", open_drawer=False), cfg)
+        except Exception as e:
+            messagebox.showerror("Test failed", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Sent", "A test page was sent to the printer.", parent=dialog)
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=12)
+    styled_button(row, "Print Test Page", test, kind="secondary").pack(side="left", padx=6)
+    styled_button(row, "Save", save, kind="primary").pack(side="left", padx=6)
+
+
+def open_write_off_dialog(screen, product_id: int) -> None:
+    """Write off (expired/damaged/...) or correct the stock of one product."""
+    conn = screen.conn
+    product = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+    if product is None:
+        return
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title(f"Write Off / Correct Stock - {product['name_en']}")
+    fit_dialog(dialog, 440, 470)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    on_hand = pos.get_stock_on_hand(conn, product_id)
+    ctk.CTkLabel(dialog, text=f"{product['name_en']}  -  on hand now: {on_hand:g} {product['unit']}",
+                 text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=16, pady=(16, 8))
+    kinds = ["Write off (loss)", "Correct count: ADD stock", "Correct count: REMOVE stock"]
+    kind_var = tk.StringVar(value=kinds[0])
+    ctk.CTkOptionMenu(dialog, values=kinds, variable=kind_var, width=380).pack(padx=16)
+    ctk.CTkLabel(dialog, text="Quantity:").pack(anchor="w", padx=16, pady=(12, 0))
+    qty_var = tk.StringVar()
+    ctk.CTkEntry(dialog, textvariable=qty_var, width=380).pack(padx=16)
+    ctk.CTkLabel(dialog, text="Write-off reason:").pack(anchor="w", padx=16, pady=(12, 0))
+    reason_var = tk.StringVar(value="expired")
+    ctk.CTkOptionMenu(dialog, values=list(inventory_module.WRITE_OFF_REASONS), variable=reason_var,
+                      width=380).pack(padx=16)
+    ctk.CTkLabel(dialog, text="Note (required for a correction):").pack(anchor="w", padx=16, pady=(12, 0))
+    note_var = tk.StringVar()
+    ctk.CTkEntry(dialog, textvariable=note_var, width=380).pack(padx=16)
+
+    def save():
+        staff_id = screen.app.current_staff_id
+        permission = "stock.write_off" if kind_var.get() == kinds[0] else "stock.adjust"
+        if not permissions_module.can(conn, staff_id, permission):
+            if permission not in permissions_module.APPROVABLE or not ask_manager_approval(
+                    dialog, conn, permission, for_staff_id=staff_id, details=product["name_en"]):
+                messagebox.showwarning("Not allowed", "This needs an Admin or the Owner.", parent=dialog)
+                return
+        try:
+            qty = float(qty_var.get())
+            if kind_var.get() == kinds[0]:
+                lost = inventory_module.write_off(conn, product_id, qty, reason_var.get(), note=note_var.get(),
+                                                  staff_id=staff_id)
+                msg = f"Written off {qty:g}. Value lost at cost: LKR {lost:,.2f}"
+            else:
+                change = qty if kind_var.get() == kinds[1] else -qty
+                inventory_module.adjust_stock(conn, product_id, change, reason=note_var.get(), staff_id=staff_id)
+                msg = f"Stock corrected by {change:+g}."
+        except ValueError as e:
+            messagebox.showerror("Can't save", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Saved", msg, parent=dialog)
+        dialog.destroy()
+        screen.refresh()
+
+    styled_button(dialog, "Save", save, kind="danger").pack(pady=16)
+
+
+def open_barcodes_dialog(screen, product_id: int) -> None:
+    conn = screen.conn
+    product = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+    if product is None:
+        return
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title(f"Barcodes - {product['name_en']}")
+    fit_dialog(dialog, 420, 420)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    ctk.CTkLabel(dialog, text=f"Main code: {product['code']}", text_color=theme.TEXT_DARK).pack(anchor="w", padx=16, pady=(16, 4))
+    ctk.CTkLabel(dialog, text="Extra barcodes (scan any of them at checkout):",
+                 text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16)
+    tree = make_treeview(dialog, ["Barcode"], {"Barcode": 340}, rows=8)
+    tree.master_frame.pack(fill="both", expand=True, padx=16, pady=8)
+
+    def refresh():
+        tree_clear(tree)
+        for b in pos.list_barcodes(conn, product_id):
+            tree_insert(tree, (b,), iid=b)
+
+    entry_var = tk.StringVar()
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(fill="x", padx=16, pady=(0, 12))
+    entry = ctk.CTkEntry(row, textvariable=entry_var, width=200, placeholder_text="Scan or type barcode")
+    entry.pack(side="left")
+    entry.focus_set()
+
+    def add():
+        try:
+            pos.add_barcode(conn, product_id, entry_var.get())
+        except ValueError as e:
+            messagebox.showerror("Can't add", str(e), parent=dialog)
+            return
+        entry_var.set("")
+        refresh()
+
+    def remove():
+        sel = tree.selection()
+        if sel:
+            pos.remove_barcode(conn, sel[0])
+            refresh()
+
+    entry.bind("<Return>", lambda e: add())
+    styled_button(row, "Add", add, kind="primary").pack(side="left", padx=6)
+    styled_button(row, "Remove Selected", remove, kind="danger").pack(side="left")
+    refresh()
+
+
+def open_delivery_dialog(screen) -> None:
+    """Receive a whole supplier delivery (several items, one supplier
+    invoice) as one GRN document - purchases.receive_purchase."""
+    conn = screen.conn
+    suppliers_rows = suppliers_module.list_suppliers(conn)
+    if not suppliers_rows:
+        messagebox.showwarning("No suppliers", "Add the supplier first (Suppliers screen).")
+        return
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Receive Delivery (GRN)")
+    fit_dialog(dialog, 760, 600)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    top = ctk.CTkFrame(dialog, fg_color="transparent")
+    top.pack(fill="x", padx=16, pady=(14, 4))
+    sup_names = [s["name"] for s in suppliers_rows]
+    sup_var = tk.StringVar(value=sup_names[0])
+    ctk.CTkLabel(top, text="Supplier:").grid(row=0, column=0, sticky="w")
+    ctk.CTkOptionMenu(top, values=sup_names, variable=sup_var, width=200).grid(row=0, column=1, padx=6)
+    ctk.CTkLabel(top, text="Their invoice no:").grid(row=0, column=2, sticky="w")
+    inv_var = tk.StringVar()
+    ctk.CTkEntry(top, textvariable=inv_var, width=140).grid(row=0, column=3, padx=6)
+    ctk.CTkLabel(top, text="Payment:").grid(row=1, column=0, sticky="w", pady=6)
+    pay_var = tk.StringVar(value="cash")
+    ctk.CTkOptionMenu(top, values=["cash", "credit", "cheque"], variable=pay_var, width=200).grid(row=1, column=1, padx=6)
+    ctk.CTkLabel(top, text="Cheque no / date:").grid(row=1, column=2, sticky="w")
+    cheque_row = ctk.CTkFrame(top, fg_color="transparent")
+    cheque_row.grid(row=1, column=3, padx=6)
+    cheque_no_var, cheque_date_var = tk.StringVar(), tk.StringVar()
+    ctk.CTkEntry(cheque_row, textvariable=cheque_no_var, width=80).pack(side="left")
+    ctk.CTkEntry(cheque_row, textvariable=cheque_date_var, width=95, placeholder_text="YYYY-MM-DD").pack(side="left", padx=4)
+
+    add_row = ctk.CTkFrame(dialog, fg_color="transparent")
+    add_row.pack(fill="x", padx=16, pady=(8, 0))
+    code_var, qty_var, cost_var, exp_var = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar()
+    for label, var, width in (("Barcode", code_var, 140), ("Qty", qty_var, 60), ("Cost each", cost_var, 80),
+                              ("Expiry YYYY-MM-DD", exp_var, 120)):
+        ctk.CTkEntry(add_row, textvariable=var, width=width, placeholder_text=label).pack(side="left", padx=(0, 6))
+    lines: list[dict] = []
+    tree = make_treeview(dialog, ["Item", "Qty", "Cost", "Line Total", "Expiry"],
+                         {"Item": 260, "Qty": 70, "Cost": 90, "Line Total": 100, "Expiry": 100}, rows=10)
+    tree.master_frame.pack(fill="both", expand=True, padx=16, pady=8)
+    total_label = ctk.CTkLabel(dialog, text="Total: LKR 0.00", font=ctk.CTkFont(size=14, weight="bold"))
+    total_label.pack(anchor="e", padx=16)
+
+    def redraw():
+        tree_clear(tree)
+        for i, ln in enumerate(lines):
+            tree_insert(tree, (ln["name"], f"{ln['qty']:g}", f"{ln['cost_price']:,.2f}",
+                               f"{ln['qty'] * ln['cost_price']:,.2f}", ln["expiry_date"] or "-"), iid=str(i))
+        total_label.configure(text=f"Total: LKR {sum(l['qty'] * l['cost_price'] for l in lines):,.2f}")
+
+    def add_line():
+        product = pos.get_product_by_code(conn, code_var.get().strip())
+        if product is None:
+            messagebox.showerror("Not found", "No active product with that barcode.", parent=dialog)
+            return
+        try:
+            qty = float(qty_var.get())
+            cost = float(cost_var.get() or product["cost_price"])
+        except ValueError:
+            messagebox.showerror("Check the numbers", "Quantity and cost must be numbers.", parent=dialog)
+            return
+        lines.append({"product_id": product["id"], "name": product["name_en"], "qty": qty, "cost_price": cost,
+                      "expiry_date": exp_var.get().strip() or None})
+        for v in (code_var, qty_var, cost_var, exp_var):
+            v.set("")
+        redraw()
+
+    def remove_line():
+        sel = tree.selection()
+        if sel:
+            lines.pop(int(sel[0]))
+            redraw()
+
+    styled_button(add_row, "Add Line", add_line, kind="primary").pack(side="left")
+    styled_button(add_row, "Remove", remove_line, kind="danger").pack(side="left", padx=6)
+
+    def save():
+        staff_id = screen.app.current_staff_id
+        if not permissions_module.can(conn, staff_id, "stock.receive"):
+            messagebox.showwarning("Admin required", "Log in as Admin or Owner to receive deliveries.", parent=dialog)
+            return
+        supplier = suppliers_rows[sup_names.index(sup_var.get())]
+        try:
+            purchase_id = purchases_module.receive_purchase(
+                conn, supplier_id=supplier["id"], lines=lines, payment_method=pay_var.get(),
+                supplier_invoice_no=inv_var.get(), staff_id=staff_id,
+                cheque_number=cheque_no_var.get(), cheque_date=cheque_date_var.get().strip() or None,
+            )
+        except ValueError as e:
+            messagebox.showerror("Can't save delivery", str(e), parent=dialog)
+            return
+        grn = conn.execute("SELECT grn_no, total FROM purchases WHERE id=?", (purchase_id,)).fetchone()
+        messagebox.showinfo("Delivery saved", f"{grn['grn_no']} saved - LKR {grn['total']:,.2f}.", parent=dialog)
+        dialog.destroy()
+        screen.refresh()
+
+    styled_button(dialog, "Save Delivery", save, kind="success").pack(pady=12)
+
+
+class ExpensesScreen(BaseScreen):
+    """Shop expenses: rent, bills, wages, transport... Entered here, they
+    lower the day's expected drawer cash (if paid from the drawer) and feed
+    the profit-and-loss figures on the owner dashboard."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("💸 Expenses", subtitle="Money the shop pays out that isn't stock - needed for the true profit")
+        form = ctk.CTkFrame(self, fg_color="transparent")
+        form.pack(fill="x", padx=12, pady=(0, 6))
+        self.cat_var = tk.StringVar()
+        self.amount_var = tk.StringVar()
+        self.desc_var = tk.StringVar()
+        self.paid_var = tk.StringVar(value="Paid from till drawer")
+        self.date_var = tk.StringVar(value=date.today().isoformat())
+        self.cat_menu = ctk.CTkOptionMenu(form, values=["(loading)"], variable=self.cat_var, width=170)
+        self.cat_menu.pack(side="left")
+        ctk.CTkEntry(form, textvariable=self.amount_var, width=100, placeholder_text="Amount LKR").pack(side="left", padx=6)
+        ctk.CTkEntry(form, textvariable=self.desc_var, width=200, placeholder_text="What for?").pack(side="left")
+        ctk.CTkOptionMenu(form, values=list(self._PAID), variable=self.paid_var, width=170).pack(side="left", padx=6)
+        ctk.CTkEntry(form, textvariable=self.date_var, width=100).pack(side="left")
+        styled_button(form, "Add Expense", self.add, kind="primary").pack(side="left", padx=6)
+        styled_button(form, "Cancel Selected", self.void_selected, kind="danger").pack(side="left")
+        self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
+        self.summary.pack(anchor="w", padx=12)
+        tree_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tree_frame.pack(fill="both", expand=True, padx=12, pady=8)
+        self.tree = make_treeview(tree_frame, ["Date", "Category", "Amount", "Paid From", "Description", "By"],
+                                  {"Date": 90, "Category": 150, "Amount": 100, "Paid From": 110,
+                                   "Description": 240, "By": 100})
+        self.tree.master_frame.pack(fill="both", expand=True)
+
+    _PAID = {"Paid from till drawer": "cash_drawer", "Paid from bank": "bank", "Paid by owner": "owner"}
+
+    def on_show(self):
+        cats = [c["name"] for c in expenses_module.list_categories(self.conn)] or ["Other"]
+        self.cat_menu.configure(values=cats)
+        if self.cat_var.get() not in cats:
+            self.cat_var.set(cats[0])
+        self.refresh()
+
+    def refresh(self):
+        tree_clear(self.tree)
+        start = date.today().replace(day=1).isoformat()
+        from datetime import timedelta
+        end = (date.today().replace(day=28) + timedelta(days=10)).replace(day=1).isoformat()
+        rows = expenses_module.list_expenses(self.conn, start, end)
+        labels = {v: k.replace("Paid ", "").capitalize() for k, v in self._PAID.items()}
+        for r in rows:
+            tree_insert(self.tree, (r["expense_date"], r["category"], f"{r['amount']:,.2f}",
+                                    labels.get(r["paid_from"], r["paid_from"]), r["description"] or "",
+                                    r["staff_name"] or ""), iid=str(r["id"]))
+        self.summary.configure(text=f"This month: LKR {expenses_module.total(self.conn, start, end):,.2f}")
+
+    def add(self):
+        staff_id = self.app.current_staff_id
+        if not self.app.logged_in:
+            messagebox.showwarning("Not logged in", "Log in first.")
+            return
+        if not permissions_module.can(self.conn, staff_id, "expense.add") and not ask_manager_approval(
+                self, self.conn, "expense.add", for_staff_id=staff_id, details=self.desc_var.get()):
+            return
+        try:
+            expenses_module.add_expense(self.conn, category=self.cat_var.get(), amount=float(self.amount_var.get()),
+                                        description=self.desc_var.get(), paid_from=self._PAID[self.paid_var.get()],
+                                        staff_id=staff_id, expense_date=self.date_var.get().strip())
+        except ValueError as e:
+            messagebox.showerror("Can't save expense", str(e))
+            return
+        self.amount_var.set("")
+        self.desc_var.set("")
+        self.refresh()
+
+    def void_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Select an expense", "Select an expense in the list first.")
+            return
+        if not permissions_module.can(self.conn, self.app.current_staff_id, "expense.void"):
+            messagebox.showwarning("Admin required", "Only an Admin or the Owner can cancel an expense.")
+            return
+        reason = ctk.CTkInputDialog(text="Why is this expense being cancelled?", title="Cancel expense").get_input()
+        if not reason:
+            return
+        try:
+            expenses_module.void_expense(self.conn, int(sel[0]), staff_id=self.app.current_staff_id, reason=reason)
+        except ValueError as e:
+            messagebox.showerror("Can't cancel", str(e))
+            return
+        self.refresh()

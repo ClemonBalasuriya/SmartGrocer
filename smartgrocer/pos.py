@@ -130,11 +130,49 @@ def _barcode_variants(code: str) -> list[str]:
 
 
 def get_product_by_code(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
+    """Find an active product by its main code OR any extra barcode added
+    with add_barcode (e.g. the same rice sold under two suppliers' barcodes,
+    or a multipack's own barcode)."""
     for variant in _barcode_variants(code):
         row = conn.execute("SELECT * FROM products WHERE code=? AND active=1", (variant,)).fetchone()
         if row is not None:
             return row
+    for variant in _barcode_variants(code):
+        row = conn.execute(
+            """SELECT p.* FROM product_barcodes b JOIN products p ON p.id=b.product_id
+               WHERE b.barcode=? AND p.active=1""",
+            (variant,),
+        ).fetchone()
+        if row is not None:
+            return row
     return None
+
+
+def add_barcode(conn: sqlite3.Connection, product_id: int, barcode: str) -> None:
+    """Give a product an extra barcode. Refuses a barcode that already
+    belongs to any product (as its main code or an extra one)."""
+    barcode = (barcode or "").strip()
+    if not barcode:
+        raise ValueError("Barcode can't be blank.")
+    if conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone() is None:
+        raise ValueError("Product not found.")
+    if get_product_by_code_any(conn, barcode) is not None or conn.execute(
+        "SELECT 1 FROM product_barcodes WHERE barcode=?", (barcode,)
+    ).fetchone():
+        raise ValueError(f"Barcode {barcode} is already used by another product.")
+    conn.execute("INSERT INTO product_barcodes (product_id, barcode) VALUES (?,?)", (product_id, barcode))
+    conn.commit()
+
+
+def remove_barcode(conn: sqlite3.Connection, barcode: str) -> None:
+    conn.execute("DELETE FROM product_barcodes WHERE barcode=?", ((barcode or "").strip(),))
+    conn.commit()
+
+
+def list_barcodes(conn: sqlite3.Connection, product_id: int) -> list[str]:
+    return [r["barcode"] for r in conn.execute(
+        "SELECT barcode FROM product_barcodes WHERE product_id=? ORDER BY barcode", (product_id,)
+    )]
 
 
 def get_product_by_code_any(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
