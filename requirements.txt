@@ -27,3 +27,6 @@ python-multipart==0.0.32
 # Thermal receipt printers installed in Windows (printing.py, mode "windows"). Not needed for
 # network (IP) printers or when no thermal printer is used.
 pywin32; sys_platform == "win32"
+
+# Keeps the email/SMS passwords in Windows Credential Manager instead of a file (notifications.py).
+keyring; sys_platform == "win32"

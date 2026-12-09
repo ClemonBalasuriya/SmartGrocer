@@ -305,3 +305,62 @@ def restore_database(backup_file: str | Path, db_path: str | Path) -> str:
         src.close()
     _verify_sqlite_file(db_path)
     return safety
+
+
+# --------------------------------------------------------------------------- #
+# Encrypted backups (Phase 10, Dec 2026) - for copies that leave the shop
+# (USB drive, Google Drive, OneDrive). AES (Fernet: AES-128-CBC + HMAC) with a
+# key made from the Owner's passphrase (PBKDF2-SHA256, 390,000 rounds, random
+# salt). Without the passphrase the file is useless - and so is a lost
+# passphrase: write it down and keep it safe.
+# --------------------------------------------------------------------------- #
+
+_ENC_MAGIC = b"SGBAK1"
+_ENC_ROUNDS = 390_000
+
+
+def _fernet(passphrase: str, salt: bytes):
+    import base64
+
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+    if len(passphrase or "") < 8:
+        raise ValueError("Use a passphrase of at least 8 characters.")
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=_ENC_ROUNDS)
+    return Fernet(base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8"))))
+
+
+def encrypted_backup(db_path: str | Path, dest_dir: str | Path, passphrase: str) -> str:
+    """Make a checked backup and save it encrypted as <name>.sgbak in dest_dir."""
+    import os
+    import tempfile
+
+    salt = os.urandom(16)
+    f = _fernet(passphrase, salt)
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = Path(backup_database(db_path, tmp))
+        token = f.encrypt(plain.read_bytes())
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / (plain.stem + ".sgbak")
+    out.write_bytes(_ENC_MAGIC + salt + token)
+    return str(out)
+
+
+def decrypt_backup(sgbak_file: str | Path, passphrase: str, dest_db: str | Path) -> str:
+    """Turn a .sgbak back into a .db file (checked). Raises ValueError on a wrong passphrase."""
+    from cryptography.fernet import InvalidToken
+
+    data = Path(sgbak_file).read_bytes()
+    if not data.startswith(_ENC_MAGIC):
+        raise ValueError("That isn't a SmartGrocer encrypted backup.")
+    salt, token = data[len(_ENC_MAGIC):len(_ENC_MAGIC) + 16], data[len(_ENC_MAGIC) + 16:]
+    try:
+        plain = _fernet(passphrase, salt).decrypt(token)
+    except InvalidToken as e:
+        raise ValueError("Wrong passphrase, or the file is damaged.") from e
+    Path(dest_db).write_bytes(plain)
+    _verify_sqlite_file(dest_db)
+    return str(dest_db)

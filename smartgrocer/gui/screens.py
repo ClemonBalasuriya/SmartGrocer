@@ -4754,6 +4754,8 @@ class ReportsScreen(BaseScreen):
         styled_button(top, "Backup Database", self.backup, kind="secondary").pack(side="left", padx=20)
         styled_button(top, "Tax / VAT Settings", lambda: open_tax_settings_dialog(self),
                       kind="secondary").pack(side="left", padx=8)
+        styled_button(top, "Encrypted Backup", lambda: open_encrypted_backup_dialog(self),
+                      kind="secondary").pack(side="left", padx=8)
 
         self.cashier_row = ctk.CTkFrame(self, fg_color="transparent")
         ctk.CTkLabel(self.cashier_row, text="Staff:", text_color=theme.TEXT_DARK).pack(side="left", padx=(12, 4))
@@ -7076,3 +7078,42 @@ def open_tax_settings_dialog(screen) -> None:
         dialog.destroy()
 
     styled_button(dialog, "Save", save, kind="primary").pack(pady=12)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 10 (Dec 2026): encrypted backup for copies that leave the shop.
+# --------------------------------------------------------------------------- #
+
+def open_encrypted_backup_dialog(screen) -> None:
+    if not permissions_module.can(screen.conn, screen.app.current_staff_id, "backup.make"):
+        messagebox.showwarning("Admin required", "Log in as Admin or Owner to make backups.")
+        return
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Encrypted Backup (USB / cloud)")
+    fit_dialog(dialog, 420, 330)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    ctk.CTkLabel(dialog, text=("For a copy you take out of the shop. Without the passphrase nobody can open it - "
+                               "including you, so write it down and keep it safe."),
+                 wraplength=380, justify="left", text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16, pady=(16, 8))
+    pw1, pw2 = tk.StringVar(), tk.StringVar()
+    for label, var in (("Passphrase (8+ characters):", pw1), ("Repeat passphrase:", pw2)):
+        ctk.CTkLabel(dialog, text=label).pack(anchor="w", padx=16, pady=(6, 0))
+        ctk.CTkEntry(dialog, textvariable=var, width=380, show="●").pack(padx=16)
+
+    def save():
+        if pw1.get() != pw2.get():
+            messagebox.showerror("Passphrases differ", "The two passphrases don't match.", parent=dialog)
+            return
+        folder = filedialog.askdirectory(parent=dialog, title="Where to save the encrypted backup (e.g. a USB drive)")
+        if not folder:
+            return
+        try:
+            path = reports.encrypted_backup(screen.app.db_path, folder, pw1.get())
+        except (ValueError, OSError, sqlite3.Error) as e:
+            messagebox.showerror("Backup failed", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Saved", f"Encrypted backup saved:\n{path}", parent=dialog)
+        dialog.destroy()
+
+    styled_button(dialog, "Choose Folder and Save", save, kind="primary").pack(pady=16)

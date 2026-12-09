@@ -314,3 +314,56 @@ def test_ramis_queue_submits_retries_and_never_sends_twice():
 def test_real_ramis_adapter_refuses_to_run_without_the_official_spec():
     with pytest.raises(NotImplementedError):
         ramis_adapter.IrdWebApiAdapter()
+
+
+# --------------------------------------------------------------------------- #
+# Phases 10-12 - encrypted backups, backup tool, logging, terminals/branches
+# --------------------------------------------------------------------------- #
+
+from smartgrocer import backup_tool, logsetup, reports  # noqa: E402
+
+
+def test_encrypted_backup_round_trip_and_wrong_passphrase():
+    conn, path = _empty_db()
+    rice = _product(conn, "111", "Rice", 250, 5)
+    pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)])
+    folder = Path(tempfile.mkdtemp())
+    enc = reports.encrypted_backup(path, folder, "kandy-tea-2026")
+    assert enc.endswith(".sgbak")
+    assert b"invoices" not in Path(enc).read_bytes()  # nothing readable inside
+    with pytest.raises(ValueError):
+        reports.decrypt_backup(enc, "wrong passphrase", folder / "x.db")
+    out = reports.decrypt_backup(enc, "kandy-tea-2026", folder / "restored.db")
+    import sqlite3
+    assert sqlite3.connect(out).execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 1
+    with pytest.raises(ValueError):
+        reports.encrypted_backup(path, folder, "short")
+
+
+def test_backup_tool_check_command(capsys):
+    conn, path = _empty_db()
+    backup = reports.backup_database(path, Path(tempfile.mkdtemp()))
+    assert backup_tool.main(["check", backup]) == 0
+    assert "OK" in capsys.readouterr().out
+    bad = Path(tempfile.mkdtemp()) / "bad.db"
+    bad.write_text("nope")
+    assert backup_tool.main(["check", str(bad)]) == 1
+
+
+def test_every_sale_records_its_branch_and_till():
+    conn, _ = _empty_db()
+    rice = _product(conn, "111", "Rice", 250, 5)
+    sale = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)], terminal="TILL-2")
+    row = conn.execute("SELECT branch_id, terminal FROM invoices WHERE id=?", (sale.invoice_id,)).fetchone()
+    assert row["branch_id"] == 1 and row["terminal"] == "TILL-2"
+    other = pos.create_invoice(conn, 1, [pos.CartLine(product_id=rice, qty=1)])
+    assert conn.execute("SELECT terminal FROM invoices WHERE id=?", (other.invoice_id,)).fetchone()[0] == pos.THIS_TERMINAL
+
+
+def test_error_log_is_written():
+    log = logsetup.setup()
+    log.error("test entry from the test suite")
+    for h in log.handlers:
+        h.flush()
+    files = list((db.ensure_output_dir() / "logs").glob("smartgrocer.log*"))
+    assert files and "test entry from the test suite" in files[0].read_text(encoding="utf-8")

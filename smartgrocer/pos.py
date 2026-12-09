@@ -30,6 +30,11 @@ from . import suppliers as suppliers_module
 
 PRICE_FIELD = {"cash": "cash_price", "credit": "credit_price", "wholesale": "wholesale_price"}
 
+# Which till rang a sale up - this PC's network name (recorded on every
+# invoice; kept from the original till when an offline sale is replayed).
+import socket as _socket
+THIS_TERMINAL = (_socket.gethostname() or "till")[:40]
+
 
 class InsufficientStockError(Exception):
     def __init__(self, product_name: str, requested: float, available: float):
@@ -512,8 +517,8 @@ def _insert_invoice_header(conn, values: tuple, invoice_no_hint: str | None) -> 
             cur = conn.execute(
                 """INSERT INTO invoices (invoice_no, uuid, datetime, staff_id, customer_name, customer_id,
                    price_tier, payment_type, subtotal, discount, net_total, cash_paid, balance,
-                   tax_total, prices_include_vat, customer_tin, origin_ref)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   tax_total, prices_include_vat, customer_tin, terminal, origin_ref)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (invoice_no, *values, invoice_no_hint if invoice_no_hint and invoice_no_hint != invoice_no else None),
             )
             return cur.lastrowid, invoice_no
@@ -557,6 +562,7 @@ def create_invoice(
     sold_at: str | None = None,
     invoice_no_hint: str | None = None,
     enforce_credit_limit: bool = True,
+    terminal: str | None = None,
 ) -> InvoiceResult:
     """Post a sale. Raises InsufficientStockError unless allow_backorder=True
     (backorder still sells, just without a batch reference / expiry deduction -
@@ -649,6 +655,7 @@ def create_invoice(
     # VAT-inclusive prices (normal retail) the total doesn't change; with
     # exclusive prices the VAT is added on top of the lines.
     sold_at = sold_at or datetime.now().isoformat(timespec="seconds")
+    terminal = terminal or THIS_TERMINAL
     line_tax, tax_added, prices_include_vat = tax_module.line_taxes(
         conn, item_rows, {p["id"]: p for p, _, _ in plan}, sold_at)
     tax_total = m.total(t for _, t in line_tax)
@@ -698,7 +705,7 @@ def create_invoice(
         "cart": [{"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0)} for c in cart],
         "price_tier": price_tier, "payment_type": payment_type, "customer_name": customer_name,
         "customer_id": customer_id, "cash_paid": cash_paid, "payments": payments,
-        "txn_uuid": txn_uuid, "sold_at": sold_at,
+        "txn_uuid": txn_uuid, "sold_at": sold_at, "terminal": terminal,
     }
     scope = getattr(conn, "command_scope", None)
     try:
@@ -718,7 +725,7 @@ def create_invoice(
                 conn,
                 (txn_uuid, sold_at, staff_id, customer_name, customer_id, price_tier, payment_type,
                  subtotal, discount_total, net_total, paid, balance, tax_total,
-                 1 if prices_include_vat else 0, customer_tin),
+                 1 if prices_include_vat else 0, customer_tin, terminal),
                 invoice_no_hint,
             )
             conn.executemany(

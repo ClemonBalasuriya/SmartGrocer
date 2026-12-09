@@ -436,6 +436,7 @@ class OfflineConnection:
             txn_uuid=payload["txn_uuid"],  # same uuid = the Main Till ignores a repeat
             sold_at=payload.get("sold_at"),
             invoice_no_hint=payload.get("local_invoice_no"),
+            terminal=payload.get("terminal"),
         )
         return result.invoice_no
 

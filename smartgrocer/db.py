@@ -25,14 +25,19 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+import os
+
 if getattr(sys, "frozen", False):
-    # Running as a PyInstaller-built .exe: __file__ would resolve inside the
-    # temporary _MEIPASS extraction folder, which is deleted after every run -
-    # that would silently reset the database on every launch. Use the folder
-    # the .exe itself lives in instead, so data/ and exports/ persist.
-    PROJECT_ROOT = Path(sys.executable).resolve().parent
+    # Installed with the Windows installer (PyInstaller build): the program
+    # folder (C:\Program Files\SmartGrocer) is read-only for normal users and
+    # replaced on every update, so the shop's data lives in the user's own
+    # application-data folder instead: %LOCALAPPDATA%\SmartGrocer\data and
+    # ...\exports. SMARTGROCER_HOME overrides it (e.g. a second drive).
+    PROJECT_ROOT = Path(os.environ.get("SMARTGROCER_HOME")
+                        or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "SmartGrocer")
 else:
-    PROJECT_ROOT = Path(__file__).resolve().parent.parent
+    PROJECT_ROOT = Path(os.environ["SMARTGROCER_HOME"]) if os.environ.get("SMARTGROCER_HOME") \
+        else Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "smartgrocer.db"
 OUTPUT_DIR = PROJECT_ROOT / "exports"  # CSV exports, planogram images, DB backups land here
 
@@ -495,6 +500,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
     purchases.ensure_schema(conn)
     from .dashboard import analytics
     analytics.ensure_schema(conn)
+    # Phase 12 groundwork - one business, one branch today; every sale also
+    # records which till (terminal) rang it up. Ready for multi-branch later.
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS businesses (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS branches (id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id),
+                                             name TEXT NOT NULL, address TEXT, created_at TEXT);
+        INSERT OR IGNORE INTO businesses (id, name, created_at) VALUES (1, 'My shop', datetime('now','localtime'));
+        INSERT OR IGNORE INTO branches (id, business_id, name, created_at) VALUES (1, 1, 'Main branch', datetime('now','localtime'));
+    """)
+    inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(invoices)")}
+    if "branch_id" not in inv_cols:
+        conn.execute("ALTER TABLE invoices ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1 REFERENCES branches(id)")
+    if "terminal" not in inv_cols:
+        conn.execute("ALTER TABLE invoices ADD COLUMN terminal TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices(customer_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_supplier ON stock_batches(supplier_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_invitems_batch ON invoice_items(batch_id)")
     # Phase 9 - VAT (off by default) and the RAMIS submission queue.
     from . import tax
     tax.ensure_schema(conn)

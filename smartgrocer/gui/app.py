@@ -77,7 +77,8 @@ NAV_ITEMS = _SAFE_NAV_ITEMS
 class SmartGrocerApp(ctk.CTk):
     def __init__(self, db_path=None):
         super().__init__()
-        self.title("SmartGrocer POS — Balasuriya Group")
+        from .. import __version__
+        self.title(f"SmartGrocer POS {__version__} — Balasuriya Group")
         self.geometry("1400x860")
         self.minsize(1100, 700)
 
@@ -766,6 +767,15 @@ class SmartGrocerApp(ctk.CTk):
     # -----------------------------------------------------------------------
     # Cleanup
     # -----------------------------------------------------------------------
+
+    def report_callback_exception(self, exc_type, exc, tb):
+        """Errors inside a button/keyboard action: log them and tell the user
+        plainly, instead of printing to a hidden console."""
+        import logging
+        logging.getLogger("smartgrocer").error("Error in a screen action", exc_info=(exc_type, exc, tb))
+        messagebox.showerror("Something went wrong",
+                             f"{exc}\n\nIf this happened during a sale, the sale was saved completely or not at all. "
+                             "The details are in exports\\logs\\smartgrocer.log.")
 
     def _on_close(self):
         if self.mobile_scan_server is not None and self.mobile_scan_server.running:
