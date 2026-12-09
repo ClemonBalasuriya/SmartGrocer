@@ -15,6 +15,13 @@ rather than depending on getting a real export file from a cooperating shop.
 An importer for a real PLU/REP export can be added later (see *Extending*
 below) once you have one.
 
+## December 2026 core-hardening update
+
+Checkout, offline sync, logins, the LAN server and backups were hardened after
+a full technical review. Read **docs/UPGRADE_GUIDE.md** before moving the shop
+to this version, and **docs/CHANGELOG.md** for the full list of changes. The
+regression tests for every fixed defect are in `tests/test_core_hardening.py`.
+
 ## What's implemented, mapped to the proposal's objectives
 
 | Objective | Module | Notes |
