@@ -22,6 +22,8 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
+from . import expenses as expenses_module
+
 
 def get_open_session(conn: sqlite3.Connection) -> sqlite3.Row | None:
     return conn.execute(
@@ -60,7 +62,12 @@ def expected_cash(conn: sqlite3.Connection, session: sqlite3.Row) -> float:
            WHERE r.returned_at >= ? AND (i.customer_id IS NULL OR i.payment_type NOT IN ('credit','mixed'))""",
         (since,),
     ).fetchone()["v"]
-    return round(session["opening_float"] + cash_sales + cash_settlements - cash_refunds, 2)
+    # Cash paid out of the drawer for shop expenses (expenses.py, paid_from='cash_drawer').
+    try:
+        drawer_expenses = expenses_module.drawer_cash_out_since(conn, since)
+    except Exception:  # a database from before expenses existed
+        drawer_expenses = 0.0
+    return round(session["opening_float"] + cash_sales + cash_settlements - cash_refunds - drawer_expenses, 2)
 
 
 def close_session(conn: sqlite3.Connection, session_id: int, counted_cash: float, note: str = "") -> dict:

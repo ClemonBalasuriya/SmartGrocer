@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Sales and profit</h1><p class="sub">{{ start }} to {{ end_incl }}</p>{{ filter(start, end_incl, 'sales') }}
+<div class="cards">
+<div class="card"><div class="k">Net sales</div><div class="v">{{ money(s.net_sales) }}</div><div class="n">refunds {{ money(s.refunds) }}</div></div>
+<div class="card"><div class="k">Cost of goods sold</div><div class="v">{{ money(s.cogs) }}</div><div class="n">FIFO batch cost</div></div>
+<div class="card"><div class="k">Gross profit</div><div class="v good">{{ money(s.gross_profit) }}</div><div class="n">margin {{ s.margin_pct }}%</div></div>
+<div class="card"><div class="k">Sales count</div><div class="v">{{ s.transactions }}</div><div class="n">avg basket {{ money(s.avg_basket) }}</div></div>
+<div class="card"><div class="k">Previous period</div><div class="v">{{ money(prev.net_sales) }}</div><div class="n">{{ change }}</div></div>
+</div>
+<section>{{ trend|safe }}</section>
+<div class="grid2"><section>{{ cats|safe }}</section><section>{{ methods|safe }}</section></div>
+<section><h2>By category</h2>{{ table(cat_rows, [('category','Category',''),('sales','Sales','money'),('profit','Profit','money')]) }}
+<p><a class="btn" href="/export/daily_sales.csv?start={{ start }}&end={{ end_incl }}">Download daily sales (CSV)</a></p></section>
+{% endblock %}

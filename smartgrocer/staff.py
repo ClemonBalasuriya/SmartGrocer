@@ -60,6 +60,7 @@ onto the new format - it happens automatically as staff log in normally.
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta
 import hmac
 import secrets
 import sqlite3
@@ -108,6 +109,80 @@ def _pin_matches(stored: str, candidate: str) -> bool:
     return hmac.compare_digest(stored, candidate)  # legacy plaintext row
 
 
+MIN_PIN_LENGTH = 4
+LOCK_AFTER_FAILED_ATTEMPTS = 5
+LOCK_MINUTES = 5
+# The PINs every copy of SmartGrocer is seeded with. Anyone who has seen
+# the software knows them, so an account still using one is asked to
+# choose a new PIN at login, and they can't be chosen as a new PIN.
+WEAK_PINS = {"0000", "1234"}
+
+
+def _validate_new_pin(pin: str) -> str:
+    pin = (pin or "").strip()
+    if not pin:
+        raise ValueError("PIN cannot be blank")
+    if len(pin) < MIN_PIN_LENGTH:
+        raise ValueError(f"PIN must be at least {MIN_PIN_LENGTH} characters long")
+    if pin in WEAK_PINS:
+        raise ValueError("That PIN is too easy to guess - please choose a different one")
+    return pin
+
+
+def _best_effort(conn, sql: str, params: tuple) -> None:
+    """Bookkeeping writes during login (failed-attempt counter, login log).
+    They must never stop someone logging in - e.g. on a Cashier Till that
+    is offline, where only sales can be saved - so a failure is rolled back
+    and ignored."""
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def lockout_minutes_left(conn: sqlite3.Connection, staff_id: int) -> int:
+    """Whole minutes until this account can try again (0 = not locked)."""
+    row = conn.execute("SELECT locked_until FROM staff WHERE id=?", (staff_id,)).fetchone()
+    if row is None or not row["locked_until"]:
+        return 0
+    try:
+        until = datetime.fromisoformat(row["locked_until"])
+    except ValueError:
+        return 0
+    seconds = (until - datetime.now()).total_seconds()
+    return max(0, int(seconds // 60) + (1 if seconds % 60 else 0)) if seconds > 0 else 0
+
+
+def needs_pin_change(conn: sqlite3.Connection, staff_id: int) -> bool:
+    row = conn.execute("SELECT must_change_pin FROM staff WHERE id=?", (staff_id,)).fetchone()
+    return bool(row and row["must_change_pin"])
+
+
+def hash_plaintext_pins(conn: sqlite3.Connection) -> int:
+    """One-time upgrade run by db.init_db: hash every PIN still stored as
+    plain text (instead of waiting for each person's next login), and flag
+    the weak/default ones so that person is asked to choose a new PIN.
+    Returns how many rows were upgraded."""
+    rows = conn.execute("SELECT id, pin FROM staff").fetchall()
+    upgraded = 0
+    for r in rows:
+        stored = r["pin"] or ""
+        if stored.startswith(_PIN_HASH_PREFIX + "$"):
+            continue
+        weak = len(stored.strip()) < MIN_PIN_LENGTH or stored.strip() in WEAK_PINS
+        conn.execute(
+            "UPDATE staff SET pin=?, must_change_pin=? WHERE id=?",
+            (_hash_pin(stored.strip()), 1 if weak else 0, r["id"]),
+        )
+        upgraded += 1
+    conn.commit()
+    return upgraded
+
+
 def verify_pin(conn: sqlite3.Connection, staff_id: int, candidate: str) -> bool:
     """Check `candidate` against staff_id's real PIN - this is what
     gui/app.py's Login and "Change My PIN" dialogs call instead of
@@ -123,12 +198,28 @@ def verify_pin(conn: sqlite3.Connection, staff_id: int, candidate: str) -> bool:
     row = conn.execute("SELECT pin FROM staff WHERE id=?", (staff_id,)).fetchone()
     if row is None:
         return False
+    if lockout_minutes_left(conn, staff_id) > 0:
+        return False  # locked: don't even check, so guessing during the lock teaches nothing
     stored = row["pin"]
+    now = datetime.now()
     if not _pin_matches(stored, candidate):
+        # Count the failure; the 5th in a row locks the account for LOCK_MINUTES.
+        _best_effort(
+            conn,
+            """UPDATE staff SET failed_attempts = COALESCE(failed_attempts,0) + 1,
+                      locked_until = CASE WHEN COALESCE(failed_attempts,0) + 1 >= ? THEN ? ELSE locked_until END
+               WHERE id=?""",
+            (LOCK_AFTER_FAILED_ATTEMPTS, (now + timedelta(minutes=LOCK_MINUTES)).isoformat(timespec="seconds"),
+             staff_id),
+        )
+        _best_effort(conn, "INSERT INTO login_events (staff_id, at, success) VALUES (?,?,0)",
+                     (staff_id, now.isoformat(timespec="seconds")))
         return False
     if not stored.startswith(_PIN_HASH_PREFIX + "$"):
-        conn.execute("UPDATE staff SET pin=? WHERE id=?", (_hash_pin(candidate), staff_id))
-        conn.commit()
+        _best_effort(conn, "UPDATE staff SET pin=? WHERE id=?", (_hash_pin(candidate), staff_id))
+    _best_effort(conn, "UPDATE staff SET failed_attempts=0, locked_until=NULL WHERE id=?", (staff_id,))
+    _best_effort(conn, "INSERT INTO login_events (staff_id, at, success) VALUES (?,?,1)",
+                 (staff_id, now.isoformat(timespec="seconds")))
     return True
 
 
@@ -157,24 +248,25 @@ def add_staff(
         raise ValueError("An Owner account already exists - only one Owner is allowed")
     if not name or not name.strip():
         raise ValueError("Name cannot be blank")
-    if not pin or not pin.strip():
-        raise ValueError("PIN cannot be blank")
+    pin = _validate_new_pin(pin)
     email = (email or "").strip() or None
     phone = (phone or "").strip() or None
     if email is not None and "@" not in email:
         raise ValueError("Email address doesn't look valid")
     cur = conn.execute(
         "INSERT INTO staff (name, role, pin, active, email, phone) VALUES (?,?,?,1,?,?)",
-        (name.strip(), role, _hash_pin(pin.strip()), email, phone),
+        (name.strip(), role, _hash_pin(pin), email, phone),
     )
     conn.commit()
     return cur.lastrowid
 
 
 def update_pin(conn: sqlite3.Connection, staff_id: int, new_pin: str) -> None:
-    if not new_pin or not new_pin.strip():
-        raise ValueError("PIN cannot be blank")
-    conn.execute("UPDATE staff SET pin=? WHERE id=?", (_hash_pin(new_pin.strip()), staff_id))
+    new_pin = _validate_new_pin(new_pin)
+    conn.execute(
+        "UPDATE staff SET pin=?, must_change_pin=0, failed_attempts=0, locked_until=NULL WHERE id=?",
+        (_hash_pin(new_pin), staff_id),
+    )
     conn.commit()
 
 

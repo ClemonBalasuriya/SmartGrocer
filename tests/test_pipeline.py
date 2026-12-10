@@ -496,13 +496,13 @@ def test_verify_pin_migrates_legacy_plaintext_pin_on_first_successful_check():
     not-yet-migrated PIN must leave it untouched - only a CONFIRMED-correct
     PIN ever triggers the rehash."""
     conn = _fresh_db()
+    # Since core-hardening (Dec 2026) db.init_db hashes every plain-text PIN
+    # straight away, including the seeded defaults, and flags the default
+    # ones so the person is asked to choose a new PIN at their next login.
     admin_row = conn.execute("SELECT * FROM staff WHERE id=1").fetchone()
-    assert admin_row["pin"] == "1234"  # seeded as plain text by db.py, unmigrated
-
+    assert admin_row["pin"].startswith("pbkdf2_sha256$")
+    assert admin_row["must_change_pin"] == 1
     assert staff.verify_pin(conn, 1, "1234")
-    migrated_pin = conn.execute("SELECT pin FROM staff WHERE id=1").fetchone()["pin"]
-    assert migrated_pin != "1234"
-    assert migrated_pin.startswith("pbkdf2_sha256$")
 
     # Still verifies correctly once migrated, and a wrong PIN still fails.
     assert staff.verify_pin(conn, 1, "1234")
@@ -538,7 +538,7 @@ def test_exactly_one_owner_seeded_by_default_never_two_never_deactivatable():
     # the hashed form the moment it's used successfully; see
     # test_verify_pin_migrates_legacy_plaintext_pin_on_first_successful_check
     # below for that migration itself.
-    assert owners[0]["pin"] == "1234"
+    assert owners[0]["pin"].startswith("pbkdf2_sha256$")  # hashed by init_db since Dec 2026
     assert staff.verify_pin(conn, owners[0]["id"], "1234")
     owner_id = owners[0]["id"]
 
@@ -1019,7 +1019,7 @@ def test_offline_connection_falls_back_and_syncs_on_reconnect():
 
         server.start(port=18790)  # Main Till is back
         outcome = till.try_reconnect()
-        assert outcome == {"synced": outcome["synced"], "failed": 0, "still_offline": False}
+        assert outcome["failed"] == 0 and outcome["review"] == 0 and outcome["still_offline"] is False
         assert till.is_online is True
         assert till.pending_count == 0
 

@@ -22,6 +22,7 @@ from .. import db
 from .. import netclient
 from .. import netserver
 from .. import offline_sync
+from .. import reports
 from .. import notifications
 from .. import staff as staff_module
 from .. import till_config
@@ -39,6 +40,7 @@ NAV_ITEMS = [
     ("📊 Dashboard",    "dashboard",   screens.DashboardScreen,   "Sales"),
     ("🛒 Checkout",     "pos",         screens.POSScreen,          "Sales"),
     ("📄 Reports",      "reports",     screens.ReportsScreen,      "Sales"),
+    ("💸 Expenses",     "expenses",    screens.ExpensesScreen,     "Sales"),
     # Stock
     ("📦 Inventory",    "inventory",   screens.InventoryScreen,    "Stock"),
     ("🚚 Suppliers",    "suppliers",   screens.SuppliersScreen,    "Stock"),
@@ -75,12 +77,14 @@ NAV_ITEMS = _SAFE_NAV_ITEMS
 class SmartGrocerApp(ctk.CTk):
     def __init__(self, db_path=None):
         super().__init__()
-        self.title("SmartGrocer POS — Balasuriya Group")
+        from .. import __version__
+        self.title(f"SmartGrocer POS {__version__} — Balasuriya Group")
         self.geometry("1400x860")
         self.minsize(1100, 700)
 
         self.db_path = db_path or db.DEFAULT_DB_PATH
         self.net_server = None
+        self.dashboard_server = None  # owner dashboard web server (smartgrocer.dashboard), started on request
         self.till_config = till_config.load()
 
         # ---- Database / connection setup (unchanged logic) -----------------
@@ -105,6 +109,7 @@ class SmartGrocerApp(ctk.CTk):
         self.mobile_scan_server = None
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_offline_sync_check()
+        self.after(5_000, self._auto_backup_tick)  # first check shortly after start-up
 
         theme.apply_global_style()
         self.configure(fg_color=theme.BG_MAIN)
@@ -400,8 +405,25 @@ class SmartGrocerApp(ctk.CTk):
             row = self.conn.execute(
                 "SELECT * FROM staff WHERE name=? AND active=1", (staff_var.get(),)
             ).fetchone()
+            if row is not None:
+                minutes = staff_module.lockout_minutes_left(self.conn, row["id"])
+                if minutes:
+                    messagebox.showerror(
+                        "Account Locked",
+                        f"Too many wrong PINs for {row['name']}. Try again in {minutes} minute(s), "
+                        "or use \"Forgot PIN?\".",
+                    )
+                    return
             if row is None or not staff_module.verify_pin(self.conn, row["id"], pin_var.get().strip()):
-                messagebox.showerror("Login Failed", "Incorrect PIN. Please try again.")
+                left = (staff_module.LOCK_AFTER_FAILED_ATTEMPTS
+                        - (self.conn.execute("SELECT failed_attempts FROM staff WHERE id=?",
+                                             (row["id"],)).fetchone()["failed_attempts"] or 0)) if row else None
+                messagebox.showerror(
+                    "Login Failed",
+                    "Incorrect PIN. Please try again."
+                    + (f" {left} attempt(s) left before this account is locked for "
+                       f"{staff_module.LOCK_MINUTES} minutes." if left is not None and 0 < left <= 3 else ""),
+                )
                 return
             if not already_open:
                 try:
@@ -415,6 +437,13 @@ class SmartGrocerApp(ctk.CTk):
             self.refresh_day_status()
             self.refresh_current_frame()
             dialog.destroy()
+            if staff_module.needs_pin_change(self.conn, row["id"]):
+                messagebox.showinfo(
+                    "Please choose a new PIN",
+                    "Your PIN is a default or easy-to-guess PIN. Please choose a new one now - "
+                    "it keeps the shop's sales and money safe.",
+                )
+                self.open_change_my_pin_dialog()
 
         dialog.bind("<Return>", lambda e: submit())
 
@@ -635,6 +664,15 @@ class SmartGrocerApp(ctk.CTk):
         till_config.save("server", pairing_code=self.net_server.pairing_code)
         self.till_config = till_config.load()
 
+    def start_dashboard(self) -> str:
+        """Start the owner dashboard on this PC (Main Till / standalone only) and return its address."""
+        if self.is_client_till():
+            raise ValueError("Open the dashboard from the Main Till - this Cashier Till doesn't hold the shop's data.")
+        if self.dashboard_server is None:
+            from ..dashboard.server import DashboardServer
+            self.dashboard_server = DashboardServer(self.db_path)
+        return self.dashboard_server.start()
+
     def stop_sharing(self) -> None:
         if self.net_server is not None:
             self.net_server.stop()
@@ -677,6 +715,33 @@ class SmartGrocerApp(ctk.CTk):
     # -----------------------------------------------------------------------
 
     _OFFLINE_SYNC_CHECK_INTERVAL_MS = 20_000
+    _AUTO_BACKUP_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000  # look every 3 hours; backs up once a day
+
+    def _auto_backup_tick(self):
+        """Daily automatic backup of this PC's own database (Main Till or a
+        standalone till - a Cashier Till's data lives on the Main Till).
+        Runs in the background so it never pauses the till."""
+        if self.till_config["mode"] != "client":
+            db_path = self.db_path
+            backup_dir = db.ensure_output_dir() / "backups"
+
+            def work():
+                return reports.auto_backup_if_due(db_path, backup_dir)
+
+            def failed(error):
+                messagebox.showwarning(
+                    "Automatic backup failed",
+                    f"Today's automatic backup could not be made: {error}\n\n"
+                    "Please use Reports -> Backup Database, and tell the Owner if this keeps happening.",
+                )
+            screens.run_in_background(self, work, lambda _path: None, failed)
+
+            def analytics_work():
+                # Overnight-style refresh of the dashboard's research results (only if older than ~20h).
+                from ..dashboard import analytics
+                return analytics.refresh_if_stale(db_path)
+            screens.run_in_background(self, analytics_work, lambda _r: None, lambda _e: None)
+        self.after(self._AUTO_BACKUP_CHECK_INTERVAL_MS, self._auto_backup_tick)
 
     def _schedule_offline_sync_check(self):
         self.after(self._OFFLINE_SYNC_CHECK_INTERVAL_MS, self._offline_sync_tick)
@@ -690,9 +755,11 @@ class SmartGrocerApp(ctk.CTk):
                 if not outcome["still_offline"]:
                     messagebox.showinfo(
                         "Back Online",
-                        f"Reconnected to Main Till — {outcome['synced']} queued transaction(s) synced."
+                        f"Reconnected to Main Till — {outcome['synced']} queued sale(s) synced."
                         if outcome["synced"] else "Reconnected to Main Till — nothing was queued.",
                     )
+                    if outcome.get("review"):
+                        screens._show_sync_review(self, conn)
                 self.refresh_current_frame()
             screens.run_in_background(self, work, done, lambda e: None)
         self._schedule_offline_sync_check()
@@ -701,11 +768,25 @@ class SmartGrocerApp(ctk.CTk):
     # Cleanup
     # -----------------------------------------------------------------------
 
+    def report_callback_exception(self, exc_type, exc, tb):
+        """Errors inside a button/keyboard action: log them and tell the user
+        plainly, instead of printing to a hidden console."""
+        import logging
+        logging.getLogger("smartgrocer").error("Error in a screen action", exc_info=(exc_type, exc, tb))
+        messagebox.showerror("Something went wrong",
+                             f"{exc}\n\nIf this happened during a sale, the sale was saved completely or not at all. "
+                             "The details are in exports\\logs\\smartgrocer.log.")
+
     def _on_close(self):
         if self.mobile_scan_server is not None and self.mobile_scan_server.running:
             self.mobile_scan_server.stop()
         if self.net_server is not None and self.net_server.running:
             self.net_server.stop()
+        if self.dashboard_server is not None:
+            try:
+                self.dashboard_server.stop()
+            except Exception:
+                pass
         try:
             self.conn.close()
         except Exception:

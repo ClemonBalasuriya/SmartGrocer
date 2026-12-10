@@ -73,21 +73,55 @@ _DEFAULT = {
 }
 
 
-def load() -> dict:
-    if not _CONFIG_PATH.exists():
-        return dict(_DEFAULT)
+# The two passwords/tokens are kept in Windows Credential Manager (through
+# the `keyring` package) when it is installed, instead of in the JSON file,
+# so a copy of the exports folder (OneDrive, a USB backup) doesn't carry
+# them. Without keyring they stay in the file, as before.
+_SECRET_KEYS = ("smtp_app_password", "twilio_auth_token")
+_KEYRING_SERVICE = "SmartGrocer"
+
+
+def _keyring():
     try:
-        data = json.loads(_CONFIG_PATH.read_text())
-    except (OSError, ValueError):
-        return dict(_DEFAULT)
+        import keyring  # type: ignore[import-not-found]
+        keyring.get_keyring()
+        return keyring
+    except Exception:
+        return None
+
+
+def load() -> dict:
     merged = dict(_DEFAULT)
-    merged.update({k: v for k, v in data.items() if k in _DEFAULT})
+    if _CONFIG_PATH.exists():
+        try:
+            data = json.loads(_CONFIG_PATH.read_text())
+            merged.update({k: v for k, v in data.items() if k in _DEFAULT})
+        except (OSError, ValueError):
+            pass
+    kr = _keyring()
+    if kr is not None:
+        for key in _SECRET_KEYS:
+            try:
+                stored = kr.get_password(_KEYRING_SERVICE, key)
+            except Exception:
+                stored = None
+            if stored:
+                merged[key] = stored
     return merged
 
 
 def save(config: dict) -> None:
     merged = dict(_DEFAULT)
     merged.update({k: v for k, v in config.items() if k in _DEFAULT})
+    kr = _keyring()
+    if kr is not None:
+        for key in _SECRET_KEYS:
+            try:
+                if merged.get(key):
+                    kr.set_password(_KEYRING_SERVICE, key, merged[key])
+                merged[key] = ""  # not written to the file
+            except Exception:
+                pass  # keyring unusable on this PC: keep it in the file
     _CONFIG_PATH.write_text(json.dumps(merged, indent=2))
 
 

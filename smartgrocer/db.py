@@ -22,16 +22,22 @@ from __future__ import annotations
 
 import sys
 import sqlite3
+import uuid
 from pathlib import Path
 
+import os
+
 if getattr(sys, "frozen", False):
-    # Running as a PyInstaller-built .exe: __file__ would resolve inside the
-    # temporary _MEIPASS extraction folder, which is deleted after every run -
-    # that would silently reset the database on every launch. Use the folder
-    # the .exe itself lives in instead, so data/ and exports/ persist.
-    PROJECT_ROOT = Path(sys.executable).resolve().parent
+    # Installed with the Windows installer (PyInstaller build): the program
+    # folder (C:\Program Files\SmartGrocer) is read-only for normal users and
+    # replaced on every update, so the shop's data lives in the user's own
+    # application-data folder instead: %LOCALAPPDATA%\SmartGrocer\data and
+    # ...\exports. SMARTGROCER_HOME overrides it (e.g. a second drive).
+    PROJECT_ROOT = Path(os.environ.get("SMARTGROCER_HOME")
+                        or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "SmartGrocer")
 else:
-    PROJECT_ROOT = Path(__file__).resolve().parent.parent
+    PROJECT_ROOT = Path(os.environ["SMARTGROCER_HOME"]) if os.environ.get("SMARTGROCER_HOME") \
+        else Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "smartgrocer.db"
 OUTPUT_DIR = PROJECT_ROOT / "exports"  # CSV exports, planogram images, DB backups land here
 
@@ -101,6 +107,70 @@ CREATE TABLE IF NOT EXISTS audit_log (
     details         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_auditlog_at ON audit_log(at);
+
+-- Every login attempt at this shop, successful or not (staff.verify_pin).
+CREATE TABLE IF NOT EXISTS login_events (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    staff_id  INTEGER REFERENCES staff(id),
+    at        TEXT NOT NULL,
+    success   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_loginevents_staff ON login_events(staff_id, at);
+
+-- Stock ledger (Phase 4): one row per change to a batch's quantity,
+-- written by triggers (see ledger.py). Never updated or deleted.
+CREATE TABLE IF NOT EXISTS stock_movements (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    batch_id    INTEGER,
+    qty_change  REAL NOT NULL,
+    reason      TEXT NOT NULL,
+    ref         TEXT,
+    at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_movements_product ON stock_movements(product_id, at);
+CREATE INDEX IF NOT EXISTS idx_movements_batch ON stock_movements(batch_id);
+CREATE INDEX IF NOT EXISTS idx_movements_at ON stock_movements(at);
+
+-- A void is its own record (who, when, why) - the original invoice keeps
+-- every figure it had; only its `voided` flag marks it reversed.
+CREATE TABLE IF NOT EXISTS invoice_voids (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_id  INTEGER NOT NULL UNIQUE REFERENCES invoices(id),
+    uuid        TEXT NOT NULL UNIQUE,
+    voided_at   TEXT NOT NULL,
+    staff_id    INTEGER REFERENCES staff(id),
+    reason      TEXT
+);
+
+-- One credit note per customer return (pos.return_items); its lines are
+-- the `returns` rows carrying its id.
+CREATE TABLE IF NOT EXISTS credit_notes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_no      TEXT UNIQUE NOT NULL,
+    uuid         TEXT UNIQUE NOT NULL,
+    invoice_id   INTEGER NOT NULL REFERENCES invoices(id),
+    issued_at    TEXT NOT NULL,
+    staff_id     INTEGER REFERENCES staff(id),
+    amount       REAL NOT NULL,
+    reason       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_creditnotes_invoice ON credit_notes(invoice_id);
+
+-- Extra barcodes for a product (Phase 8) - its main code stays in products.code.
+CREATE TABLE IF NOT EXISTS product_barcodes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    barcode     TEXT UNIQUE NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_productbarcodes_product ON product_barcodes(product_id);
+
+-- Which numbered schema upgrades this database has had (see _migrate).
+CREATE TABLE IF NOT EXISTS schema_version (
+    version     INTEGER PRIMARY KEY,
+    applied_at  TEXT NOT NULL,
+    note        TEXT
+);
 
 CREATE TABLE IF NOT EXISTS invoices (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -376,6 +446,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE staff ADD COLUMN email TEXT")
     if "phone" not in staff_cols:
         conn.execute("ALTER TABLE staff ADD COLUMN phone TEXT")
+    if "failed_attempts" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0")
+    if "locked_until" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN locked_until TEXT")
+    if "must_change_pin" not in staff_cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0")
     supplier_cols = {r["name"] for r in conn.execute("PRAGMA table_info(suppliers)")}
     if "payable_balance" not in supplier_cols:
         conn.execute("ALTER TABLE suppliers ADD COLUMN payable_balance REAL NOT NULL DEFAULT 0")
@@ -385,6 +461,69 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # explicitly marked 'cheque' or 'not paid yet' (see
         # pos.receive_stock) sets anything else.
         conn.execute("ALTER TABLE stock_batches ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'paid'")
+    if "uuid" not in inv_cols:
+        # core-hardening (Dec 2026): a globally unique id per sale, generated
+        # by whichever till rang it up. Posting the same uuid twice is
+        # ignored (pos.create_invoice), which is what makes replaying an
+        # offline till's sales safe. Existing rows get one back-filled.
+        conn.execute("ALTER TABLE invoices ADD COLUMN uuid TEXT")
+        rows = conn.execute("SELECT id FROM invoices WHERE uuid IS NULL").fetchall()
+        conn.executemany("UPDATE invoices SET uuid=? WHERE id=?", [(uuid.uuid4().hex, r["id"]) for r in rows])
+    if "origin_ref" not in inv_cols:
+        # The invoice number an offline Cashier Till printed on the customer's
+        # receipt, when the Main Till had to give the sale a different number.
+        conn.execute("ALTER TABLE invoices ADD COLUMN origin_ref TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_uuid ON invoices(uuid)")
+    # Phase 4 - stock ledger. Label columns on stock_batches, triggers that
+    # write stock_movements, and a one-time opening balance per batch so the
+    # ledger explains today's stock from the moment it is switched on.
+    batch_cols = {r["name"] for r in conn.execute("PRAGMA table_info(stock_batches)")}
+    for col in ("change_reason", "change_ref", "change_token"):
+        if col not in batch_cols:
+            conn.execute(f"ALTER TABLE stock_batches ADD COLUMN {col} TEXT")
+    ret_cols = {r["name"] for r in conn.execute("PRAGMA table_info(returns)")}
+    if "credit_note_id" not in ret_cols:
+        conn.execute("ALTER TABLE returns ADD COLUMN credit_note_id INTEGER REFERENCES credit_notes(id)")
+    from . import ledger  # local import: ledger has no db dependency, this keeps db.py importable first
+    ledger_was_empty = conn.execute("SELECT 1 FROM stock_movements LIMIT 1").fetchone() is None
+    if ledger_was_empty:
+        conn.execute(
+            """INSERT INTO stock_movements (product_id, batch_id, qty_change, reason, ref, at)
+               SELECT product_id, id, ROUND(qty_remaining, 3), 'opening', batch_no,
+                      strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')
+               FROM stock_batches WHERE qty_remaining <> 0"""
+        )
+    conn.executescript(ledger.TRIGGERS_SQL)
+    # Phase 8 - expenses and purchase documents keep their own schema.
+    from . import expenses, purchases
+    expenses.ensure_schema(conn)
+    purchases.ensure_schema(conn)
+    from .dashboard import analytics
+    analytics.ensure_schema(conn)
+    # Phase 12 groundwork - one business, one branch today; every sale also
+    # records which till (terminal) rang it up. Ready for multi-branch later.
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS businesses (id INTEGER PRIMARY KEY, name TEXT NOT NULL, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS branches (id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id),
+                                             name TEXT NOT NULL, address TEXT, created_at TEXT);
+        INSERT OR IGNORE INTO businesses (id, name, created_at) VALUES (1, 'My shop', datetime('now','localtime'));
+        INSERT OR IGNORE INTO branches (id, business_id, name, created_at) VALUES (1, 1, 'Main branch', datetime('now','localtime'));
+    """)
+    inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(invoices)")}
+    if "branch_id" not in inv_cols:
+        # No REFERENCES here: SQLite can't add a foreign-key column with a
+        # default to a table that already has rows (every real shop's).
+        conn.execute("ALTER TABLE invoices ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 1")
+    if "terminal" not in inv_cols:
+        conn.execute("ALTER TABLE invoices ADD COLUMN terminal TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices(customer_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_batches_supplier ON stock_batches(supplier_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_invitems_batch ON invoice_items(batch_id)")
+    # Phase 9 - VAT (off by default) and the RAMIS submission queue.
+    from . import tax
+    tax.ensure_schema(conn)
+    from .ramis import queue as ramis_queue
+    ramis_queue.ensure_schema(conn)
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version
@@ -393,6 +532,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # price, so there's nothing to doubt about rows that predate it.
         conn.execute("ALTER TABLE products ADD COLUMN price_verified INTEGER NOT NULL DEFAULT 1")
     conn.commit()
+
+
+SCHEMA_VERSION = 2  # 1 = everything before Dec 2026; 2 = core-hardening
+
+
+def _record_schema_version(conn: sqlite3.Connection, version: int, note: str) -> None:
+    from datetime import datetime
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_version (version, applied_at, note) VALUES (?,?,?)",
+        (version, datetime.now().isoformat(timespec="seconds"), note),
+    )
+    conn.commit()
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT MAX(version) v FROM schema_version").fetchone()
+    return row["v"] or 1
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -428,6 +584,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT COUNT(*) c FROM shop_settings").fetchone()["c"] == 0:
         conn.execute("INSERT INTO shop_settings (id, default_credit_limit) VALUES (1, 0)")
     conn.commit()
+    # Hash any PIN still stored as plain text (the seeded defaults above, or
+    # an older database) and flag weak ones for a change at next login.
+    from . import staff as staff_module  # local import: staff never imports db
+    staff_module.hash_plaintext_pins(conn)
+    _record_schema_version(conn, SCHEMA_VERSION, "core-hardening: uuid, login lockout, hashed PINs")
 
 
 def reset_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:

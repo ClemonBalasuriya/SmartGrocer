@@ -24,6 +24,8 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
+from . import ledger
+
 
 def add_supplier(conn: sqlite3.Connection, name: str, phone: str = "", address: str = "") -> int:
     cur = conn.execute(
@@ -224,7 +226,10 @@ def return_to_supplier(
         credit_amount = qty * batch["cost_price"]
     if credit_amount < 0:
         raise ValueError("Credit amount can't be negative.")
-    conn.execute("UPDATE stock_batches SET qty_remaining = qty_remaining - ? WHERE id=?", (qty, batch_id))
+    conn.execute(
+        "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining - ?, 3)" + ledger.label_sql() + " WHERE id=?",
+        (qty, *ledger.label_params("supplier_return", reason or None), batch_id),
+    )
     cur = conn.execute(
         """INSERT INTO supplier_returns (supplier_id, product_id, batch_id, qty, credit_amount, returned_at, reason)
            VALUES (?,?,?,?,?,?,?)""",

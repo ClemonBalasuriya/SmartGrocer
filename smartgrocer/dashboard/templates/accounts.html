@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table %}{% block body %}
+<h1>Customers and suppliers</h1><p class="sub">Money owed to the shop, and money the shop owes.</p>
+<div class="cards">
+<div class="card"><div class="k">Customers owe</div><div class="v warn">{{ money(owed_to_us) }}</div><div class="n">{{ credit|length }} customers</div></div>
+<div class="card"><div class="k">Over 60 days</div><div class="v bad">{{ money(old_credit) }}</div><div class="n">chase these first</div></div>
+<div class="card"><div class="k">Shop owes suppliers</div><div class="v">{{ money(owed_by_us) }}</div><div class="n">{{ payables|length }} suppliers</div></div>
+<div class="card"><div class="k">Cheques to cover</div><div class="v">{{ money(cheque_total) }}</div><div class="n">{{ cheques|length }} pending</div></div>
+</div>
+<section>{{ ageing_chart|safe }}</section>
+<section><h2>Customer credit</h2>{{ table(credit, [('name','Customer',''),('phone','Phone',''),('balance','Owes','money'),('credit_limit','Limit','money'),('bucket','Age',''),('last_payment','Last paid',''),('over_limit','Over limit','flag')], 'No customer owes the shop anything.') }}
+<p><a class="btn" href="/export/credit.csv">Download (CSV)</a></p></section>
+<div class="grid2"><section><h2>Supplier balances</h2>{{ table(payables, [('name','Supplier',''),('owed','Owed','money')], 'Nothing owed.') }}</section>
+<section><h2>Cheques due</h2>{{ table(cheques, [('cheque_date','Date',''),('supplier','Supplier',''),('cheque_number','Cheque',''),('amount','Amount','money')], 'No pending cheques.') }}</section></div>
+{% endblock %}

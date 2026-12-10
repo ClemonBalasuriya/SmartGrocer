@@ -15,6 +15,30 @@ rather than depending on getting a real export file from a cooperating shop.
 An importer for a real PLU/REP export can be added later (see *Extending*
 below) once you have one.
 
+## SmartGrocer 2.0 (December 2026)
+
+After a full technical review, checkout, offline sync, logins, the LAN server and backups
+were hardened, and the roadmap features were added:
+
+| Feature | Where | Code |
+|---|---|---|
+| Owner dashboard (phone/laptop on shop Wi-Fi) | Network -> Owner Dashboard | `smartgrocer/dashboard/` |
+| Expenses and profit after expenses | Expenses screen; dashboard Finance | `expenses.py` |
+| Write-offs and stock corrections | Inventory -> Write Off / Correct Stock | `inventory.py` |
+| Multi-item supplier deliveries (GRN) | Inventory -> Receive Delivery | `purchases.py` |
+| Extra barcodes | Inventory -> Extra Barcodes | `pos.add_barcode` |
+| Manager approval by PIN | Discounts, returns, voids, write-offs | `permissions.py` |
+| Thermal receipts and cash drawer | Network -> Receipt Printer | `printing.py` |
+| Stock ledger, void records, credit notes | automatic | `ledger.py`, `pos.py` |
+| VAT (off by default), RAMIS queue | Reports -> Tax / VAT Settings | `tax.py`, `ramis/` |
+| Encrypted backups, backup tool | Reports -> Encrypted Backup | `reports.py`, `backup_tool.py` |
+| Error log | `exports/logs/` | `logsetup.py` |
+| Windows installer | `installer/build_windows.bat` | `smartgrocer.spec`, `installer/` |
+
+Read **docs/UPGRADE_GUIDE.md** before moving the shop to 2.0. Also: `docs/CHANGELOG.md`,
+`docs/KPI_DEFINITIONS.md`, `docs/TAX_AND_RAMIS.md`. Tests: `python -m pytest tests`
+(127 tests, including an upgrade of a pre-2.0 database in `tests/test_upgrade.py`).
+
 ## What's implemented, mapped to the proposal's objectives
 
 | Objective | Module | Notes |

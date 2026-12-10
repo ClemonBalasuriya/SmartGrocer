@@ -16,3 +16,17 @@ opencv-contrib-python==5.0.0.93   # fallback barcode/QR decoding for the phone-s
 pyzbar==0.1.9                     # PRIMARY barcode/QR decoder for the phone scanner - far more reliable than OpenCV's own detector; self-contained on Windows, nothing extra to install
 cryptography==50.0.1              # self-signed HTTPS certificate so the phone-scanner's live camera works (mobile_scan.py)
 pytest==9.1.1                    # test runner for test_pipeline.py
+
+# Owner dashboard (smartgrocer/dashboard) - pinned to the versions it was tested with.
+starlette==1.7.0
+uvicorn==0.54.0
+jinja2==3.1.6
+itsdangerous==2.2.0
+python-multipart==0.0.32
+
+# Thermal receipt printers installed in Windows (printing.py, mode "windows"). Not needed for
+# network (IP) printers or when no thermal printer is used.
+pywin32; sys_platform == "win32"
+
+# Keeps the email/SMS passwords in Windows Credential Manager instead of a file (notifications.py).
+keyring; sys_platform == "win32"

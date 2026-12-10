@@ -29,6 +29,9 @@ def main():
             db.init_db(conn)
             conn.close()
 
+    from smartgrocer import __version__, logsetup
+    log = logsetup.setup()
+    log.info("SmartGrocer %s starting", __version__)
     from smartgrocer.gui.app import run
     run()
 

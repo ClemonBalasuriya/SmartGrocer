@@ -36,7 +36,28 @@ try:
 except ImportError:  # pragma: no cover - exercised on machines without statsmodels
     STATSMODELS_AVAILABLE = False
 
+try:
+    from scipy.stats import norm as _norm
+    SCIPY_AVAILABLE = True
+except ImportError:  # pragma: no cover - scipy ships as a statsmodels dependency
+    SCIPY_AVAILABLE = False
+
 SEASON_LENGTH = 7  # weekly seasonality on daily data
+
+
+def _z_score(alpha: float) -> float:
+    """Two-sided normal critical value for a (1 - alpha) prediction
+    interval, used by the from-scratch residual-based interval functions
+    below (Holt-Winters, Seasonal Naive). Uses scipy when available;
+    falls back to the standard 95% constant otherwise, since scipy ships
+    as a statsmodels dependency and is virtually always present whenever
+    SARIMA/SARIMAX are (STATSMODELS_AVAILABLE) - the fallback only
+    matters on a machine that also lacks scipy."""
+    if SCIPY_AVAILABLE:
+        return float(_norm.ppf(1 - alpha / 2))
+    if abs(alpha - 0.05) > 1e-9:
+        raise ValueError("scipy is required for an interval confidence level other than 95% (alpha=0.05)")
+    return 1.959963984540054
 
 
 # --------------------------------------------------------------------------- #
@@ -107,12 +128,16 @@ def _fit_holt_winters(y: np.ndarray, m: int, alpha: float, beta: float, gamma: f
     return level, trend, seasonal, fitted
 
 
-def forecast_holt_winters(train: pd.Series, horizon: int, season: int = SEASON_LENGTH) -> np.ndarray | None:
-    y = train.values.astype(float)
-    m = season
-    if len(y) < 2 * m + 1:
-        return None
-    best = None  # (sse, level, trend, seasonal)
+def _select_holt_winters_fit(y: np.ndarray, m: int):
+    """Grid-searches the same (alpha, beta, gamma) candidates
+    forecast_holt_winters always has, and returns the best fit's
+    (sse, level, trend, seasonal, fitted) - factored out of
+    forecast_holt_winters (unchanged below) so
+    forecast_holt_winters_interval can reuse the identical fitted model
+    and its in-sample residuals instead of deriving a different one.
+    Returns None on failure, exactly as the inline version did before
+    this refactor."""
+    best = None  # (sse, level, trend, seasonal, fitted)
     grid = itertools.product([0.1, 0.3, 0.5], [0.05, 0.15, 0.3], [0.1, 0.3, 0.5])
     for alpha, beta, gamma in grid:
         try:
@@ -124,15 +149,91 @@ def forecast_holt_winters(train: pd.Series, horizon: int, season: int = SEASON_L
             continue
         sse = float(np.sum((y[mask] - fitted[mask]) ** 2))
         if best is None or sse < best[0]:
-            best = (sse, level, trend, seasonal)
+            best = (sse, level, trend, seasonal, fitted)
+    return best
+
+
+def forecast_holt_winters(train: pd.Series, horizon: int, season: int = SEASON_LENGTH) -> np.ndarray | None:
+    y = train.values.astype(float)
+    m = season
+    if len(y) < 2 * m + 1:
+        return None
+    best = _select_holt_winters_fit(y, m)
     if best is None:
         return None
-    _, level, trend, seasonal = best
+    _, level, trend, seasonal, _fitted = best
     forecasts = []
     for h in range(1, horizon + 1):
         season_idx = seasonal[len(seasonal) - m + ((h - 1) % m)]
         forecasts.append(max(0.0, level[-1] + h * trend[-1] + season_idx))
     return np.array(forecasts, dtype=float)
+
+
+def forecast_holt_winters_interval(train: pd.Series, horizon: int, season: int = SEASON_LENGTH,
+                                    alpha: float = 0.05) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Residual-based prediction interval for Holt-Winters: there is no
+    native conf_int() for this from-scratch implementation (statsmodels
+    is not involved), so this is the standard substitute - fit the exact
+    same grid-searched model forecast_holt_winters uses (via the shared
+    _select_holt_winters_fit helper), take the in-sample one-step-ahead
+    residual standard deviation, and grow the interval half-width with
+    sqrt(h) across the horizon: the classic random-walk approximation for
+    how forecast-error variance accumulates over multiple steps (Hyndman
+    & Athanasopoulos, Forecasting: Principles and Practice, ch. 8).
+    Returns (point, lower, upper) or None on failure - additive alongside
+    forecast_holt_winters, which callers needing only the point forecast
+    keep using unchanged."""
+    y = train.values.astype(float)
+    m = season
+    if len(y) < 2 * m + 1:
+        return None
+    best = _select_holt_winters_fit(y, m)
+    if best is None:
+        return None
+    _, level, trend, seasonal, fitted = best
+    mask = ~np.isnan(fitted)
+    if mask.sum() < 10:
+        return None
+    resid = y[mask] - fitted[mask]
+    sigma = float(np.std(resid, ddof=1)) if len(resid) > 1 else 0.0
+    if sigma <= 0:
+        return None
+    z = _z_score(alpha)
+    point = []
+    for h in range(1, horizon + 1):
+        season_idx = seasonal[len(seasonal) - m + ((h - 1) % m)]
+        point.append(max(0.0, level[-1] + h * trend[-1] + season_idx))
+    point = np.array(point, dtype=float)
+    width = z * sigma * np.sqrt(np.arange(1, horizon + 1))
+    lower = np.clip(point - width, 0, None)
+    upper = point + width
+    return point, lower, upper
+
+
+def forecast_seasonal_naive_interval(train: pd.Series, horizon: int, season: int = SEASON_LENGTH,
+                                      alpha: float = 0.05) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Residual-based prediction interval for Seasonal Naive: the
+    in-sample residual is each day's actual minus the value exactly one
+    season (7 days) earlier - the same quantity Seasonal Naive forecasts
+    with - and the half-width grows with sqrt(h), the same random-walk
+    convention as forecast_holt_winters_interval. Returns
+    (point, lower, upper) or None on failure - additive alongside
+    forecast_seasonal_naive, unchanged."""
+    point = forecast_seasonal_naive(train, horizon, season)
+    if point is None:
+        return None
+    y = train.values.astype(float)
+    resid = y[season:] - y[:-season]
+    if len(resid) < 10:
+        return None
+    sigma = float(np.std(resid, ddof=1))
+    if sigma <= 0:
+        return None
+    z = _z_score(alpha)
+    width = z * sigma * np.sqrt(np.arange(1, horizon + 1))
+    lower = np.clip(point - width, 0, None)
+    upper = point + width
+    return point, lower, upper
 
 
 def forecast_sarima(train: pd.Series, horizon: int,
@@ -167,6 +268,175 @@ def forecast_sarimax(train: pd.Series, horizon: int, exog_train: np.ndarray, exo
         return None
 
 
+def forecast_sarima_interval(train: pd.Series, horizon: int,
+                              order=(1, 1, 1), seasonal_order=(0, 1, 1, SEASON_LENGTH),
+                              alpha: float = 0.05) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Additive alongside forecast_sarima (unchanged, still used wherever
+    only the point forecast is needed): fits the identical SARIMAX model
+    once and also returns the native statsmodels prediction interval from
+    the same fitted forecast object (get_forecast().conf_int(alpha=
+    alpha)) - the textbook state-space forecast interval, already
+    correctly accounting for the model's own estimated uncertainty, not a
+    separate approximation. alpha=0.05 (default) is a 95% interval.
+    Returns (point, lower, upper) or None on failure, mirroring
+    forecast_sarima's None-on-failure contract."""
+    if not STATSMODELS_AVAILABLE or len(train) < 2 * SEASON_LENGTH + 5:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = SARIMAX(train.values, order=order, seasonal_order=seasonal_order,
+                             enforce_stationarity=False, enforce_invertibility=False)
+            fit = model.fit(disp=False)
+            fc = fit.get_forecast(steps=horizon)
+            point = np.clip(np.asarray(fc.predicted_mean, dtype=float), 0, None)
+            ci = np.asarray(fc.conf_int(alpha=alpha), dtype=float)
+            lower = np.clip(ci[:, 0], 0, None)
+            upper = np.clip(ci[:, 1], 0, None)
+        return point, lower, upper
+    except Exception:
+        return None
+
+
+def forecast_sarimax_interval(train: pd.Series, horizon: int, exog_train: np.ndarray, exog_future: np.ndarray,
+                               order=(1, 1, 1), seasonal_order=(0, 1, 1, SEASON_LENGTH),
+                               alpha: float = 0.05) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """SARIMAX counterpart of forecast_sarima_interval - see its
+    docstring. Additive alongside forecast_sarimax (unchanged)."""
+    if not STATSMODELS_AVAILABLE or len(train) < 2 * SEASON_LENGTH + 5:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model = SARIMAX(train.values, exog=exog_train, order=order, seasonal_order=seasonal_order,
+                             enforce_stationarity=False, enforce_invertibility=False)
+            fit = model.fit(disp=False)
+            fc = fit.get_forecast(steps=horizon, exog=exog_future)
+            point = np.clip(np.asarray(fc.predicted_mean, dtype=float), 0, None)
+            ci = np.asarray(fc.conf_int(alpha=alpha), dtype=float)
+            lower = np.clip(ci[:, 0], 0, None)
+            upper = np.clip(ci[:, 1], 0, None)
+        return point, lower, upper
+    except Exception:
+        return None
+
+
+def _croston_decompose(y: np.ndarray, alpha: float):
+    """Shared Croston-style exponential smoothing of the two series the
+    method splits intermittent demand into: nonzero-demand SIZES and the
+    INTERVALS (in periods) between successive nonzero-demand points.
+    Returns (z, p) - the smoothed size and smoothed interval - or None if
+    there are fewer than 2 nonzero-demand observations to smooth over.
+    Used by both forecast_croston and forecast_sba so the two stay
+    perfectly consistent except for SBA's bias-correction factor."""
+    nonzero_idx = np.flatnonzero(y > 0)
+    if len(nonzero_idx) < 2:
+        return None
+    sizes = y[nonzero_idx]
+    intervals = np.diff(nonzero_idx).astype(float)
+    intervals = np.concatenate(([float(nonzero_idx[0] + 1)], intervals))
+    z, p = sizes[0], intervals[0]
+    for i in range(1, len(sizes)):
+        z = alpha * sizes[i] + (1 - alpha) * z
+        p = alpha * intervals[i] + (1 - alpha) * p
+    if p <= 0:
+        return None
+    return z, p
+
+
+def _select_croston_alpha(y: np.ndarray, alphas=(0.05, 0.1, 0.2, 0.3, 0.4)):
+    """Picks the smoothing constant that minimises one-step-ahead
+    squared error on the nonzero-demand SIZE series - at each
+    nonzero-demand point, compare the rate estimate from BEFORE that
+    observation was folded in against the size that actually arrived,
+    the same "does yesterday's smoothed state predict today's new
+    observation" principle the from-scratch Holt-Winters grid search
+    above already uses for its own (alpha, beta, gamma) selection, kept
+    here for methodological consistency. Returns (best_alpha, z, p) or
+    None if there isn't enough nonzero-demand history to evaluate any
+    candidate."""
+    nonzero_idx = np.flatnonzero(y > 0)
+    if len(nonzero_idx) < 3:
+        return None
+    sizes = y[nonzero_idx]
+    intervals = np.diff(nonzero_idx).astype(float)
+    intervals = np.concatenate(([float(nonzero_idx[0] + 1)], intervals))
+    best = None  # (sse, alpha, z, p)
+    for alpha in alphas:
+        z, p = sizes[0], intervals[0]
+        sse = 0.0
+        for i in range(1, len(sizes)):
+            prev_rate = z / p if p > 0 else 0.0
+            sse += (sizes[i] - prev_rate) ** 2
+            z = alpha * sizes[i] + (1 - alpha) * z
+            p = alpha * intervals[i] + (1 - alpha) * p
+        if best is None or sse < best[0]:
+            best = (sse, alpha, z, p)
+    if best is None or best[3] <= 0:
+        return None
+    _, alpha, z, p = best
+    return alpha, z, p
+
+
+def forecast_croston(train: pd.Series, horizon: int, alpha: float | None = None) -> np.ndarray | None:
+    """Croston's method (Croston 1972) for intermittent demand: splits
+    the series into nonzero-demand SIZES and the INTERVALS between
+    nonzero-demand periods, exponentially smooths each independently,
+    and forecasts a constant per-period rate = smoothed size / smoothed
+    interval. Built for exactly the kind of sparse, irregular demand
+    pattern slow-moving grocery products show, where Seasonal Naive and
+    Holt-Winters - built for regular/seasonal patterns - struggle
+    (Kolassa 2016; Tian et al. 2021; Rozanec et al. 2021, already in the
+    literature review). If alpha is None (default), the smoothing
+    constant is chosen by _select_croston_alpha's one-step-ahead SSE
+    grid search rather than fixed in advance. Returns a flat-rate
+    forecast (the same value repeated across horizon) or None if there's
+    not enough history / fewer than 2 (alpha given) or 3 (alpha search)
+    nonzero-demand observations."""
+    y = train.values.astype(float)
+    if len(y) < 30:
+        return None
+    if alpha is None:
+        selected = _select_croston_alpha(y)
+        if selected is None:
+            return None
+        _, z, p = selected
+    else:
+        decomposed = _croston_decompose(y, alpha)
+        if decomposed is None:
+            return None
+        z, p = decomposed
+    if p <= 0:
+        return None
+    return np.full(horizon, max(0.0, z / p), dtype=float)
+
+
+def forecast_sba(train: pd.Series, horizon: int, alpha: float | None = None) -> np.ndarray | None:
+    """Syntetos-Boylan Approximation (Syntetos & Boylan 2005): the same
+    Croston decomposition as forecast_croston (including the same
+    alpha-selection rule when alpha is None), with the standard
+    bias-correction factor (1 - alpha/2) applied to the forecast rate -
+    Croston's method is known to be biased high for intermittent demand,
+    and SBA is the widely-cited fix. Returns None under the same
+    conditions as forecast_croston."""
+    y = train.values.astype(float)
+    if len(y) < 30:
+        return None
+    if alpha is None:
+        selected = _select_croston_alpha(y)
+        if selected is None:
+            return None
+        alpha, z, p = selected
+    else:
+        decomposed = _croston_decompose(y, alpha)
+        if decomposed is None:
+            return None
+        z, p = decomposed
+    if p <= 0:
+        return None
+    return np.full(horizon, max(0.0, (z / p) * (1 - alpha / 2)), dtype=float)
+
+
 # Each entry takes (train, horizon, exog) where exog is the dict
 # build_exog_variants() returns - {"festival": (train_arr, future_arr)}.
 # A weather-aware second SARIMAX variant ("festival+weather") used to sit
@@ -178,6 +448,31 @@ MODEL_REGISTRY = {
     "SARIMA": lambda train, horizon, exog: forecast_sarima(train, horizon),
     "SARIMAX (festival)": lambda train, horizon, exog: (
         forecast_sarimax(train, horizon, *exog["festival"]) if "festival" in exog else None
+    ),
+}
+
+# Candidate models specifically for intermittent / slow-moving demand -
+# deliberately NOT folded into MODEL_REGISTRY, so the live POS
+# (select_best_model / generate_purchase_list) is completely unaffected
+# by this addition; it stays exactly as already deployed. This is a
+# separate, additional comparison set for Objective 1's slow-mover tier -
+# merge it with MODEL_REGISTRY in an evaluation script that specifically
+# wants to compare against it (e.g. evaluate_slow_mover_forecasting.py).
+INTERMITTENT_MODEL_REGISTRY = {
+    "Croston": lambda train, horizon, exog: forecast_croston(train, horizon),
+    "SBA": lambda train, horizon, exog: forecast_sba(train, horizon),
+}
+
+# Interval counterpart of MODEL_REGISTRY: each entry takes
+# (train, horizon, exog, alpha) and returns (point, lower, upper) or
+# None, on exactly the same four models - additive, MODEL_REGISTRY
+# itself is unchanged and every existing caller keeps working as before.
+MODEL_INTERVAL_REGISTRY = {
+    "Seasonal Naive": lambda train, horizon, exog, alpha: forecast_seasonal_naive_interval(train, horizon, alpha=alpha),
+    "Holt-Winters": lambda train, horizon, exog, alpha: forecast_holt_winters_interval(train, horizon, alpha=alpha),
+    "SARIMA": lambda train, horizon, exog, alpha: forecast_sarima_interval(train, horizon, alpha=alpha),
+    "SARIMAX (festival)": lambda train, horizon, exog, alpha: (
+        forecast_sarimax_interval(train, horizon, *exog["festival"], alpha=alpha) if "festival" in exog else None
     ),
 }
 

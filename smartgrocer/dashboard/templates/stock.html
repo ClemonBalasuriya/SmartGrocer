@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table %}{% block body %}
+<h1>Stock</h1><p class="sub">What's on the shelves, what's running out and what's at risk.</p>
+<div class="cards">
+<div class="card"><div class="k">Stock value</div><div class="v">{{ money(value) }}</div><div class="n">at cost price</div></div>
+<div class="card"><div class="k">Low stock</div><div class="v warn">{{ low|length }}</div><div class="n">below reorder level</div></div>
+<div class="card"><div class="k">Expiring in 14 days</div><div class="v bad">{{ money(expiring_value) }}</div><div class="n">{{ expiring|length }} batches, at cost</div></div>
+<div class="card"><div class="k">Dead stock</div><div class="v warn">{{ money(dead_value) }}</div><div class="n">{{ dead|length }} items unsold 60+ days</div></div>
+<div class="card"><div class="k">Waste this month</div><div class="v">{{ money(waste.waste_value) }}</div><div class="n">{{ waste.waste_rate_pct }}% of cost of sales</div></div>
+</div>
+<section><h2>Running low</h2>{{ table(low, [('name','Item',''),('category','Category',''),('on_hand','On hand','num'),('reorder_level','Reorder at','num')], 'Nothing below its reorder level.') }}
+<p><a class="btn" href="/export/low_stock.csv">Download (CSV)</a></p></section>
+<section><h2>Expiring soon</h2>{{ table(expiring, [('name','Item',''),('expiry_date','Expires',''),('days_left','Days left','num'),('qty','Qty','num'),('value_at_cost','Value at cost','money')], 'Nothing expiring in the next 14 days.') }}</section>
+<section><h2>Dead stock (no sale in 60 days)</h2>{{ table(dead[:30], [('name','Item',''),('category','Category',''),('on_hand','On hand','num'),('value_at_cost','Value at cost','money'),('last_sold','Last sold','')], 'Every item in stock has sold in the last 60 days.') }}</section>
+<section><h2>Recent stock takes</h2>{{ table(takes, [('finished_at','Finished',''),('category','Category',''),('variance_value','Variance LKR','money')], 'No stock takes yet.') }}</section>
+{% endblock %}

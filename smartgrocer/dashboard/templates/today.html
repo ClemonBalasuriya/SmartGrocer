@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table %}{% block body %}
+<h1>Today · {{ day }}</h1><p class="sub">Live figures for today's trading.</p>
+<div class="cards">
+<div class="card"><div class="k">Net sales</div><div class="v">{{ money(s.net_sales) }}</div><div class="n">LKR, after refunds</div></div>
+<div class="card"><div class="k">Sales</div><div class="v">{{ s.transactions }}</div><div class="n">avg basket {{ money(s.avg_basket) }}</div></div>
+<div class="card"><div class="k">Gross profit</div><div class="v {{ 'good' if s.gross_profit > 0 else '' }}">{{ money(s.gross_profit) }}</div><div class="n">margin {{ s.margin_pct }}%</div></div>
+<div class="card"><div class="k">Same day last week</div><div class="v">{{ money(lastweek.net_sales) }}</div><div class="n">whole day · today is still going</div></div>
+<div class="card"><div class="k">Cash expected in drawer</div><div class="v">{{ money(drawer) if drawer is not none else '—' }}</div><div class="n">{{ 'day open' if drawer is not none else 'day not opened' }}</div></div>
+<div class="card"><div class="k">Low stock</div><div class="v {{ 'warn' if low > 0 else '' }}">{{ low }}</div><div class="n">items below reorder level</div></div>
+<div class="card"><div class="k">Expiring in 7 days</div><div class="v {{ 'bad' if expiring > 0 else '' }}">{{ expiring }}</div><div class="n">batches</div></div>
+<div class="card"><div class="k">Stock checks</div><div class="v {{ 'good' if ledger_ok else 'bad' }}">{{ 'OK' if ledger_ok else ledger_bad ~ ' issue(s)' }}</div><div class="n">ledger vs stock · backup {{ backup }}</div></div>
+</div>
+<section>{{ hourly|safe }}</section>
+<div class="grid2">
+<section><h2>Top items today</h2>{{ table(top, [('name','Item',''),('qty','Qty','num'),('sales','Sales','money'),('profit','Profit','money')]) }}</section>
+<section><h2>How customers paid</h2>{{ table(methods, [('method','Method',''),('amount','LKR','money')]) }}</section>
+</div>
+{% if insights %}<section><h2>What to look at</h2>{% for i in insights %}<div class="insight">{{ i.text or i.message or i }}</div>{% endfor %}</section>{% endif %}
+{% endblock %}

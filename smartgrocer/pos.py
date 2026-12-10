@@ -16,13 +16,24 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import customers as customers_module
+from . import ledger
+from . import money as m
+from . import netclient
+from . import tax as tax_module
 from . import suppliers as suppliers_module
 
 PRICE_FIELD = {"cash": "cash_price", "credit": "credit_price", "wholesale": "wholesale_price"}
+
+# Which till rang a sale up - this PC's network name (recorded on every
+# invoice; kept from the original till when an offline sale is replayed).
+import socket as _socket
+THIS_TERMINAL = (_socket.gethostname() or "till")[:40]
 
 
 class InsufficientStockError(Exception):
@@ -125,11 +136,49 @@ def _barcode_variants(code: str) -> list[str]:
 
 
 def get_product_by_code(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
+    """Find an active product by its main code OR any extra barcode added
+    with add_barcode (e.g. the same rice sold under two suppliers' barcodes,
+    or a multipack's own barcode)."""
     for variant in _barcode_variants(code):
         row = conn.execute("SELECT * FROM products WHERE code=? AND active=1", (variant,)).fetchone()
         if row is not None:
             return row
+    for variant in _barcode_variants(code):
+        row = conn.execute(
+            """SELECT p.* FROM product_barcodes b JOIN products p ON p.id=b.product_id
+               WHERE b.barcode=? AND p.active=1""",
+            (variant,),
+        ).fetchone()
+        if row is not None:
+            return row
     return None
+
+
+def add_barcode(conn: sqlite3.Connection, product_id: int, barcode: str) -> None:
+    """Give a product an extra barcode. Refuses a barcode that already
+    belongs to any product (as its main code or an extra one)."""
+    barcode = (barcode or "").strip()
+    if not barcode:
+        raise ValueError("Barcode can't be blank.")
+    if conn.execute("SELECT 1 FROM products WHERE id=?", (product_id,)).fetchone() is None:
+        raise ValueError("Product not found.")
+    if get_product_by_code_any(conn, barcode) is not None or conn.execute(
+        "SELECT 1 FROM product_barcodes WHERE barcode=?", (barcode,)
+    ).fetchone():
+        raise ValueError(f"Barcode {barcode} is already used by another product.")
+    conn.execute("INSERT INTO product_barcodes (product_id, barcode) VALUES (?,?)", (product_id, barcode))
+    conn.commit()
+
+
+def remove_barcode(conn: sqlite3.Connection, barcode: str) -> None:
+    conn.execute("DELETE FROM product_barcodes WHERE barcode=?", ((barcode or "").strip(),))
+    conn.commit()
+
+
+def list_barcodes(conn: sqlite3.Connection, product_id: int) -> list[str]:
+    return [r["barcode"] for r in conn.execute(
+        "SELECT barcode FROM product_barcodes WHERE product_id=? ORDER BY barcode", (product_id,)
+    )]
 
 
 def get_product_by_code_any(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
@@ -328,7 +377,8 @@ def deactivate_product(conn: sqlite3.Connection, product_id: int) -> None:
     if product is None:
         raise ValueError("Product not found")
     conn.execute("UPDATE products SET active=0 WHERE id=?", (product_id,))
-    conn.execute("UPDATE stock_batches SET qty_remaining=0 WHERE product_id=?", (product_id,))
+    conn.execute("UPDATE stock_batches SET qty_remaining=0" + ledger.label_sql() + " WHERE product_id=? AND qty_remaining<>0",
+                 (*ledger.label_params("deactivate", product["code"]), product_id))
     conn.commit()
 
 
@@ -357,6 +407,7 @@ def receive_stock(
     payment_method: str = "cash",
     cheque_number: str = "",
     cheque_date: str | None = None,
+    reason: str = "receive",
 ) -> int:
     """Add stock for a product that ALREADY exists in the catalog (a
     restock / GRN) - as opposed to add_product, which creates the catalog
@@ -395,9 +446,10 @@ def receive_stock(
     payment_status = "credit" if payment_method == "credit" else "paid"
     cur = conn.execute(
         """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
-           received_date,expiry_date,cost_price,supplier_id,payment_status) VALUES (?,?,?,?,?,?,?,?,?)""",
+           received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (product_id, batch_no, qty, qty, datetime.now().date().isoformat(), expiry_date, cost_price,
-         supplier_id, payment_status),
+         supplier_id, payment_status, reason, batch_no),
     )
     batch_id = cur.lastrowid
     if supplier_id is not None and payment_method != "cash":
@@ -435,6 +487,65 @@ def _fifo_batches(conn: sqlite3.Connection, product_id: int) -> list[sqlite3.Row
     ).fetchall()
 
 
+def _safe_rollback(conn) -> None:
+    """Undo whatever the current transaction wrote. Never raises - it is
+    only ever called while another error is already on its way up, and
+    that original error is the one the cashier needs to see."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
+
+def _is_invoice_no_clash(error: Exception) -> bool:
+    return "invoice_no" in str(error)
+
+
+def _insert_invoice_header(conn, values: tuple, invoice_no_hint: str | None) -> tuple[int, str]:
+    """Insert the invoices row, picking the next free invoice number.
+
+    Two tills checking out at the same instant can both read the same "last
+    invoice number" - the UNIQUE constraint then rejects the second insert.
+    Instead of failing that sale, take the next number and try again. A
+    rejected INSERT only cancels that one statement, not the transaction,
+    so the stock already deducted for this sale stays in place."""
+    candidates = [invoice_no_hint] if invoice_no_hint else []
+    last_error = None
+    for attempt in range(8):
+        invoice_no = candidates.pop(0) if candidates else _next_invoice_no(conn)
+        try:
+            cur = conn.execute(
+                """INSERT INTO invoices (invoice_no, uuid, datetime, staff_id, customer_name, customer_id,
+                   price_tier, payment_type, subtotal, discount, net_total, cash_paid, balance,
+                   tax_total, prices_include_vat, customer_tin, terminal, origin_ref)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (invoice_no, *values, invoice_no_hint if invoice_no_hint and invoice_no_hint != invoice_no else None),
+            )
+            return cur.lastrowid, invoice_no
+        except (sqlite3.IntegrityError, netclient.RemoteIntegrityError) as e:
+            if not _is_invoice_no_clash(e):
+                raise
+            last_error = e
+    raise ValueError(f"Could not get a free invoice number, please try again ({last_error}).")
+
+
+def _invoice_result_from_row(conn, inv) -> InvoiceResult:
+    items = conn.execute(
+        "SELECT product_id, batch_id, qty, unit_price, discount, line_total FROM invoice_items WHERE invoice_id=?",
+        (inv["id"],),
+    ).fetchall()
+    return InvoiceResult(
+        invoice_id=inv["id"], invoice_no=inv["invoice_no"], subtotal=inv["subtotal"],
+        discount=inv["discount"], net_total=inv["net_total"], cash_paid=inv["cash_paid"],
+        balance=inv["balance"],
+        lines=[(r["product_id"], r["batch_id"], r["qty"], r["unit_price"], r["discount"], r["line_total"]) for r in items],
+    )
+
+
+def get_invoice_by_uuid(conn, txn_uuid: str):
+    return conn.execute("SELECT * FROM invoices WHERE uuid=?", (txn_uuid,)).fetchone()
+
+
 def create_invoice(
     conn: sqlite3.Connection,
     staff_id: int,
@@ -446,6 +557,12 @@ def create_invoice(
     cash_paid: float | None = None,
     allow_backorder: bool = False,
     payments: list[tuple[str, float]] | None = None,
+    *,
+    txn_uuid: str | None = None,
+    sold_at: str | None = None,
+    invoice_no_hint: str | None = None,
+    enforce_credit_limit: bool = True,
+    terminal: str | None = None,
 ) -> InvoiceResult:
     """Post a sale. Raises InsufficientStockError unless allow_backorder=True
     (backorder still sells, just without a batch reference / expiry deduction -
@@ -461,137 +578,230 @@ def create_invoice(
 
     A sale with any "credit" portion requires customer_id, and raises
     customers.CreditLimitExceededError if it would push that customer's
-    outstanding balance over their credit limit."""
+    outstanding balance over their credit limit.
+
+    Safety guarantees (core-hardening, Dec 2026):
+    - All-or-nothing: everything is checked BEFORE anything is written, and
+      the writes happen in one transaction that is rolled back on any error,
+      so a refused sale (credit limit, stock, bad discount) never changes stock.
+    - Stock is reduced relatively (qty_remaining = qty_remaining - n), never
+      overwritten with a value read earlier, so two tills selling the same
+      item at the same time can't erase each other's sale.
+    - Every sale has a txn_uuid. Posting the same txn_uuid twice returns
+      the first sale instead of creating a duplicate - this is what makes
+      replaying an offline till's sales safe.
+    - On a Cashier Till that is offline, the whole sale is queued as ONE
+      "sale" command (see offline_sync.OfflineConnection.command_scope), not
+      as raw SQL, and replayed through this same function on the Main Till."""
     if price_tier not in PRICE_FIELD:
         raise ValueError(f"Unknown price_tier: {price_tier}")
+    if not cart:
+        raise ValueError("The cart is empty.")
     price_field = PRICE_FIELD[price_tier]
+    txn_uuid = txn_uuid or uuid.uuid4().hex
 
-    product_rows = {}
+    existing = get_invoice_by_uuid(conn, txn_uuid)
+    if existing is not None:
+        return _invoice_result_from_row(conn, existing)
+
+    # ---- 1. Read and plan. Nothing is written in this step. ----
+    plan = []  # (product row, [(batch_id or None, qty)], line discount)
     for line in cart:
+        line_qty = m.qty(line.qty)
+        if line_qty <= 0:
+            raise ValueError("Quantity must be more than zero.")
         p = conn.execute("SELECT * FROM products WHERE id=?", (line.product_id,)).fetchone()
         if p is None:
             raise ValueError(f"Unknown product_id {line.product_id}")
-        product_rows[line.product_id] = p
         available = get_stock_on_hand(conn, line.product_id)
-        if available < line.qty and not allow_backorder:
-            raise InsufficientStockError(p["name_en"], line.qty, available)
-
-    subtotal = 0.0
-    line_discount_total = 0.0
-    item_rows = []  # (product_id, batch_id, qty, unit_price, discount, line_total)
-
-    for line in cart:
-        p = product_rows[line.product_id]
-        unit_price = p[price_field]
-        left = line.qty
-        batches = _fifo_batches(conn, line.product_id)
-        drawn_any = False
-        for b in batches:
+        if not m.qty_enough(available, line_qty) and not allow_backorder:
+            raise InsufficientStockError(p["name_en"], line_qty, m.qty(available))
+        parts = []
+        left = line_qty
+        for b in _fifo_batches(conn, line.product_id):
             if left <= 0:
                 break
-            take = min(b["qty_remaining"], left)
+            take = m.qty(min(b["qty_remaining"], left))
             if take <= 0:
                 continue
-            new_remaining = b["qty_remaining"] - take
-            conn.execute("UPDATE stock_batches SET qty_remaining=? WHERE id=?", (new_remaining, b["id"]))
-            share_discount = line.discount * (take / line.qty) if line.qty else 0
-            line_total = round(unit_price * take - share_discount, 2)
-            item_rows.append((line.product_id, b["id"], take, unit_price, share_discount, line_total))
-            subtotal += unit_price * take
-            line_discount_total += share_discount
-            left -= take
-            drawn_any = True
-        if left > 0:  # backorder remainder with no batch reference
-            line_total = round(unit_price * left - (line.discount if not drawn_any else 0), 2)
-            item_rows.append((line.product_id, None, left, unit_price, 0.0, line_total))
-            subtotal += unit_price * left
+            parts.append((b["id"], take))
+            left = m.qty(left - take)
+        if left > m.QTY_EPSILON:
+            if not allow_backorder:
+                raise InsufficientStockError(p["name_en"], line_qty, m.qty(line_qty - left))
+            parts.append((None, left))  # backorder remainder with no batch reference
+        plan.append((p, parts, m.money(line.discount or 0)))
 
-    net_total = round(subtotal - line_discount_total, 2)
+    # ---- 2. Amounts, in decimal, rounded once per stored line. ----
+    item_rows = []  # (product_id, batch_id, qty, unit_price, discount, line_total)
+    gross_parts = []
+    for p, parts, line_discount in plan:
+        unit_price = m.money(p[price_field])
+        gross = [m.mul(unit_price, take) for _, take in parts]
+        if line_discount < 0:
+            raise ValueError(f"Discount on '{p['name_en']}' can't be negative.")
+        if line_discount > m.total(gross) + 0.001:
+            raise ValueError(f"Discount on '{p['name_en']}' is more than that line's total.")
+        shares = m.split(line_discount, gross)  # spread over every part, backorder included
+        for (batch_id, take), g, share in zip(parts, gross, shares):
+            item_rows.append((p["id"], batch_id, take, unit_price, share, m.money(g - share)))
+        gross_parts.extend(gross)
+
+    subtotal = m.total(gross_parts)
+    net_total = m.total(r[5] for r in item_rows)  # the invoice IS the sum of its lines
+    discount_total = m.money(subtotal - net_total)
+
+    # VAT (tax.py) - all zeros unless the shop is VAT-registered. With
+    # VAT-inclusive prices (normal retail) the total doesn't change; with
+    # exclusive prices the VAT is added on top of the lines.
+    sold_at = sold_at or datetime.now().isoformat(timespec="seconds")
+    terminal = terminal or THIS_TERMINAL
+    line_tax, tax_added, prices_include_vat = tax_module.line_taxes(
+        conn, item_rows, {p["id"]: p for p, _, _ in plan}, sold_at)
+    tax_total = m.total(t for _, t in line_tax)
+    net_total = m.money(net_total + tax_added)
+    customer_tin = None
+    if customer_id is not None and tax_total:
+        row = conn.execute("SELECT tin FROM customers WHERE id=?", (customer_id,)).fetchone()
+        customer_tin = row["tin"] if row else None
 
     credit_amount = 0.0
     if payments:
-        total_paid = round(sum(a for _, a in payments), 2)
-        credit_amount = round(sum(a for m, a in payments if m == "credit"), 2)
-        paid = round(total_paid - credit_amount, 2)
-        balance = round(total_paid - net_total, 2)
-        methods = {m for m, _ in payments}
+        payments = [(method, m.money(amount)) for method, amount in payments]
+        total_paid = m.total(a for _, a in payments)
+        credit_amount = m.total(a for meth, a in payments if meth == "credit")
+        paid = m.money(total_paid - credit_amount)
+        balance = m.money(total_paid - net_total)
+        methods = {meth for meth, _ in payments}
         payment_type = "mixed" if len(methods) > 1 else next(iter(methods))
     else:
-        paid = cash_paid if cash_paid is not None else (net_total if payment_type != "credit" else 0.0)
-        balance = round(paid - net_total, 2)
+        paid = m.money(cash_paid) if cash_paid is not None else (net_total if payment_type != "credit" else 0.0)
+        balance = m.money(paid - net_total)
         if payment_type == "credit":
-            credit_amount = round(net_total - paid, 2)
+            credit_amount = m.money(net_total - paid)
 
-    if credit_amount > 1e-6:
+    if credit_amount > 0:
         if customer_id is None:
             raise ValueError("customer_id is required when part of a sale is on credit.")
-        customers_module.check_credit_limit(conn, customer_id, credit_amount)
+        if enforce_credit_limit:
+            customers_module.check_credit_limit(conn, customer_id, credit_amount)
 
-    invoice_no = _next_invoice_no(conn)
-
-    cur = conn.execute(
-        """INSERT INTO invoices (invoice_no,datetime,staff_id,customer_name,customer_id,price_tier,
-           payment_type,subtotal,discount,net_total,cash_paid,balance)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (invoice_no, datetime.now().isoformat(timespec="seconds"), staff_id, customer_name, customer_id,
-         price_tier, payment_type, round(subtotal, 2), round(line_discount_total, 2), net_total,
-         paid, balance),
-    )
-    invoice_id = cur.lastrowid
-    conn.executemany(
-        """INSERT INTO invoice_items (invoice_id,product_id,batch_id,qty,unit_price,discount,line_total)
-           VALUES (?,?,?,?,?,?,?)""",
-        [(invoice_id, *row) for row in item_rows],
-    )
-    # invoice_payments is always populated (even for a plain, non-split sale)
-    # so cash-drawer reconciliation has one source of truth for how much of
-    # any given sale actually landed as cash vs card/cheque/credit. The
-    # amount recorded is what the shop RETAINS, not what was tendered -
-    # e.g. a cash sale where the customer handed over more and got change
-    # back records only net_total, since the change leaves the same drawer.
     if payments:
         recorded_payments = payments
     elif payment_type == "credit":
         recorded_payments = []
-        if paid > 1e-6:
-            recorded_payments.append(("cash", round(paid, 2)))
-        if credit_amount > 1e-6:
+        if paid > 0:
+            recorded_payments.append(("cash", paid))
+        if credit_amount > 0:
             recorded_payments.append(("credit", credit_amount))
     else:
-        recorded_payments = [(payment_type, round(min(paid, net_total), 2))]
-    conn.executemany(
-        "INSERT INTO invoice_payments (invoice_id, method, amount) VALUES (?,?,?)",
-        [(invoice_id, m, a) for m, a in recorded_payments if a > 1e-6],
-    )
-    if credit_amount > 1e-6:
-        customers_module.record_credit_sale(conn, customer_id, credit_amount)
-    conn.commit()
+        # The amount recorded is what the shop RETAINS, not what was
+        # tendered - change handed back leaves the same drawer.
+        recorded_payments = [(payment_type, m.money(min(paid, net_total)))]
+
+    # ---- 3. Write everything in one transaction. ----
+    command_payload = {
+        "staff_id": staff_id,
+        "cart": [{"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0)} for c in cart],
+        "price_tier": price_tier, "payment_type": payment_type, "customer_name": customer_name,
+        "customer_id": customer_id, "cash_paid": cash_paid, "payments": payments,
+        "txn_uuid": txn_uuid, "sold_at": sold_at, "terminal": terminal,
+    }
+    scope = getattr(conn, "command_scope", None)
+    try:
+        with (scope("sale", command_payload) if scope else nullcontext()) as queued:
+            for product_id, batch_id, take, *_ in item_rows:
+                if batch_id is None:
+                    continue
+                cur = conn.execute(
+                    """UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining - ?, 3)""" + ledger.label_sql()
+                    + """ WHERE id=? AND qty_remaining + ? >= ?""",
+                    (take, *ledger.label_params("sale", txn_uuid), batch_id, m.QTY_EPSILON, take),
+                )
+                if cur.rowcount == 0:
+                    name = next(p["name_en"] for p, _, _ in plan if p["id"] == product_id)
+                    raise InsufficientStockError(name, take, 0.0)  # another till sold it a moment ago
+            invoice_id, invoice_no = _insert_invoice_header(
+                conn,
+                (txn_uuid, sold_at, staff_id, customer_name, customer_id, price_tier, payment_type,
+                 subtotal, discount_total, net_total, paid, balance, tax_total,
+                 1 if prices_include_vat else 0, customer_tin, terminal),
+                invoice_no_hint,
+            )
+            conn.executemany(
+                """INSERT INTO invoice_items (invoice_id,product_id,batch_id,qty,unit_price,discount,line_total,
+                   tax_rate,tax_amount) VALUES (?,?,?,?,?,?,?,?,?)""",
+                [(invoice_id, *row, rate, tax) for row, (rate, tax) in zip(item_rows, line_tax)],
+            )
+            conn.executemany(
+                "INSERT INTO invoice_payments (invoice_id, method, amount) VALUES (?,?,?)",
+                [(invoice_id, meth, a) for meth, a in recorded_payments if a > 0],
+            )
+            if credit_amount > 0:
+                conn.execute(
+                    "UPDATE customers SET credit_balance = ROUND(credit_balance + ?, 2) WHERE id=?",
+                    (credit_amount, customer_id),
+                )
+            conn.commit()
+    except BaseException:
+        _safe_rollback(conn)
+        raise
 
     return InvoiceResult(
-        invoice_id=invoice_id, invoice_no=invoice_no, subtotal=round(subtotal, 2),
-        discount=round(line_discount_total, 2), net_total=net_total, cash_paid=paid,
+        invoice_id=invoice_id, invoice_no=invoice_no, subtotal=subtotal,
+        discount=discount_total, net_total=net_total, cash_paid=paid,
         balance=balance, lines=item_rows,
     )
 
 
-def void_invoice(conn: sqlite3.Connection, invoice_id: int) -> None:
+def void_invoice(conn: sqlite3.Connection, invoice_id: int, staff_id: int | None = None, reason: str = "") -> None:
     """Reverse an invoice: restore stock to the batches it was drawn from,
-    reverse any credit-account charge it created, and mark it voided."""
+    reverse any credit-account charge it created, and mark it voided.
+    All-or-nothing: rolled back on any error.
+
+    The invoice's own figures are never changed - an `invoice_voids` row
+    records who voided it, when and why, and every stock movement it
+    causes is labelled 'void' in the ledger."""
+    void_uuid = uuid.uuid4().hex
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
     if inv is None or inv["voided"]:
         return
     items = conn.execute("SELECT * FROM invoice_items WHERE invoice_id=?", (invoice_id,)).fetchall()
-    for it in items:
-        if it["batch_id"] is not None:
+    returned = conn.execute(
+        "SELECT product_id, batch_id, COALESCE(SUM(qty),0) q FROM returns WHERE invoice_id=? GROUP BY product_id, batch_id",
+        (invoice_id,),
+    ).fetchall()
+    already_back = {(r["product_id"], r["batch_id"]): r["q"] for r in returned}
+    try:
+        for it in items:
+            if it["batch_id"] is None:
+                continue
+            # Anything already returned against this line went back to stock then - don't add it twice.
+            key = (it["product_id"], it["batch_id"])
+            back = min(it["qty"], already_back.get(key, 0.0))
+            already_back[key] = already_back.get(key, 0.0) - back
+            restore = m.qty(it["qty"] - back)
+            if restore > 0:
+                conn.execute(
+                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3)" + ledger.label_sql()
+                    + " WHERE id=?",
+                    (restore, *ledger.label_params("void", inv["invoice_no"]), it["batch_id"]),
+                )
+        credit_charged = m.money(inv["net_total"] - inv["cash_paid"])
+        if inv["customer_id"] is not None and credit_charged > 0:
             conn.execute(
-                "UPDATE stock_batches SET qty_remaining = qty_remaining + ? WHERE id=?",
-                (it["qty"], it["batch_id"]),
+                "UPDATE customers SET credit_balance = ROUND(credit_balance - ?, 2) WHERE id=?",
+                (credit_charged, inv["customer_id"]),
             )
-    credit_charged = round(inv["net_total"] - inv["cash_paid"], 2)
-    if inv["customer_id"] is not None and credit_charged > 1e-6:
-        customers_module.record_credit_sale(conn, inv["customer_id"], -credit_charged)
-    conn.execute("UPDATE invoices SET voided=1 WHERE id=?", (invoice_id,))
-    conn.commit()
+        conn.execute("UPDATE invoices SET voided=1 WHERE id=?", (invoice_id,))
+        conn.execute(
+            "INSERT INTO invoice_voids (invoice_id, uuid, voided_at, staff_id, reason) VALUES (?,?,?,?,?)",
+            (invoice_id, void_uuid, datetime.now().isoformat(timespec="seconds"), staff_id, reason or None),
+        )
+        conn.commit()
+    except BaseException:
+        _safe_rollback(conn)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -638,46 +848,89 @@ def returnable_items(conn: sqlite3.Connection, invoice_id: int) -> list[dict]:
     return result
 
 
+def _next_credit_note_no(conn) -> str:
+    row = conn.execute("SELECT note_no FROM credit_notes ORDER BY id DESC LIMIT 1").fetchone()
+    n = int(row["note_no"].replace("CN", "")) + 1 if row else 1
+    return f"CN{n:07d}"
+
+
 def return_items(
-    conn: sqlite3.Connection, invoice_id: int, lines: list[tuple[int, int | None, float]], reason: str = ""
+    conn: sqlite3.Connection, invoice_id: int, lines: list[tuple[int, int | None, float]], reason: str = "",
+    staff_id: int | None = None,
 ) -> float:
     """Return some quantity of one or more lines from an invoice: restocks
     the batch it came from (if any) and logs the refund value. `lines` is a
     list of (product_id, batch_id, qty) tuples - batch_id may be None for a
-    backorder line. Returns the total refund amount."""
+    backorder line. Returns the total refund amount.
+
+    All-or-nothing, and refuses to return more than is still returnable on
+    that line (so the same item can't be refunded twice). The refund uses
+    the price actually charged after that line's discount, not the list price."""
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
     if inv is None:
         raise ValueError(f"Unknown invoice_id {invoice_id}")
-    total_refund = 0.0
+    if inv["voided"]:
+        raise ValueError("This invoice was voided, so nothing on it can be returned.")
+    returnable = {}
+    for r in returnable_items(conn, invoice_id):
+        key = (r["product_id"], r["batch_id"])
+        returnable[key] = returnable.get(key, 0.0) + r["returnable_qty"]
+    refunds = []
     now = datetime.now().isoformat(timespec="seconds")
-    for product_id, batch_id, qty in lines:
-        if qty <= 0:
-            continue
-        item = conn.execute(
-            """SELECT unit_price FROM invoice_items WHERE invoice_id=? AND product_id=? AND
-               (batch_id IS ?) LIMIT 1""",
-            (invoice_id, product_id, batch_id),
-        ).fetchone()
-        unit_price = item["unit_price"] if item else 0.0
-        refund = round(unit_price * qty, 2)
-        total_refund += refund
-        if batch_id is not None:
-            conn.execute(
-                "UPDATE stock_batches SET qty_remaining = qty_remaining + ? WHERE id=?", (qty, batch_id)
-            )
-        conn.execute(
-            """INSERT INTO returns (invoice_id, product_id, batch_id, qty, refund_amount, returned_at, reason)
-               VALUES (?,?,?,?,?,?,?)""",
-            (invoice_id, product_id, batch_id, qty, refund, now, reason),
+    try:
+        # One credit note per return; its amount is filled in once the lines are priced.
+        note_no = _next_credit_note_no(conn)
+        note_cur = conn.execute(
+            "INSERT INTO credit_notes (note_no, uuid, invoice_id, issued_at, staff_id, amount, reason) VALUES (?,?,?,?,?,0,?)",
+            (note_no, uuid.uuid4().hex, invoice_id, now, staff_id, reason or None),
         )
-    total_refund = round(total_refund, 2)
-    # If the original sale had a credit portion, reduce the customer's
-    # outstanding balance by the refunded amount rather than handing back cash.
-    if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):
-        credit_charged = round(inv["net_total"] - inv["cash_paid"], 2)
-        if credit_charged > 1e-6:
-            customers_module.record_credit_sale(conn, inv["customer_id"], -min(total_refund, credit_charged))
-    conn.commit()
+        credit_note_id = note_cur.lastrowid
+        for product_id, batch_id, qty in lines:
+            qty = m.qty(qty)
+            if qty <= 0:
+                continue
+            key = (product_id, batch_id)
+            if not m.qty_enough(returnable.get(key, 0.0), qty):
+                raise ValueError(
+                    f"Can't return {qty} of product {product_id}: only {m.qty(returnable.get(key, 0.0))} left to return on this invoice."
+                )
+            returnable[key] = returnable.get(key, 0.0) - qty
+            item = conn.execute(
+                """SELECT SUM(qty) q, SUM(line_total) lt FROM invoice_items WHERE invoice_id=? AND product_id=? AND
+                   (batch_id IS ?)""",
+                (invoice_id, product_id, batch_id),
+            ).fetchone()
+            paid_per_unit = (item["lt"] / item["q"]) if item and item["q"] else 0.0
+            refund = m.mul(paid_per_unit, qty)
+            refunds.append(refund)
+            if batch_id is not None:
+                conn.execute(
+                    "UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining + ?, 3)" + ledger.label_sql()
+                    + " WHERE id=?",
+                    (qty, *ledger.label_params("return", note_no), batch_id),
+                )
+            conn.execute(
+                """INSERT INTO returns (invoice_id, product_id, batch_id, qty, refund_amount, returned_at, reason,
+                   credit_note_id) VALUES (?,?,?,?,?,?,?,?)""",
+                (invoice_id, product_id, batch_id, qty, refund, now, reason, credit_note_id),
+            )
+        total_refund = m.total(refunds)
+        if not refunds:
+            raise ValueError("Nothing to return - choose at least one item and a quantity above zero.")
+        conn.execute("UPDATE credit_notes SET amount=? WHERE id=?", (total_refund, credit_note_id))
+        # If the original sale had a credit portion, reduce the customer's
+        # outstanding balance by the refunded amount rather than handing back cash.
+        if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):
+            credit_charged = m.money(inv["net_total"] - inv["cash_paid"])
+            if credit_charged > 0:
+                conn.execute(
+                    "UPDATE customers SET credit_balance = ROUND(credit_balance - ?, 2) WHERE id=?",
+                    (min(total_refund, credit_charged), inv["customer_id"]),
+                )
+        conn.commit()
+    except BaseException:
+        _safe_rollback(conn)
+        raise
     return total_refund
 
 

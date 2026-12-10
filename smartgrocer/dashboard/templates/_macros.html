@@ -1,0 +1,15 @@
+{% macro money(v) %}{{ "{:,.2f}".format(v or 0) }}{% endmacro %}
+{% macro filter(start, end_incl, page) %}
+<form class="filter" method="get" action="/{{ page }}">
+  <label>From <input type="date" name="start" value="{{ start }}"></label>
+  <label>To <input type="date" name="end" value="{{ end_incl }}"></label><button>Show</button>
+  <span class="presets"><a href="?range=today">Today</a><a href="?range=7d">7 days</a><a href="?range=30d">30 days</a><a href="?range=month">This month</a><a href="?range=lastmonth">Last month</a></span>
+</form>
+{% endmacro %}
+{% macro table(rows, cols, empty="Nothing to show.") %}
+{% if rows %}<div class="tw"><table><tr>{% for key, label, kind in cols %}<th class="{{ 'num' if kind in ('money','num') else '' }}">{{ label }}</th>{% endfor %}</tr>
+{% for r in rows %}<tr>{% for key, label, kind in cols %}{% set v = r[key] %}
+<td class="{{ 'num' if kind in ('money','num') else '' }}">{% if kind == 'money' %}{{ "{:,.2f}".format(v or 0) }}{% elif kind == 'num' %}{{ ('{:,.3f}'.format(v)).rstrip('0').rstrip('.') if v is not none else '' }}{% elif kind == 'flag' %}{% if v %}<span class="pill bad">yes</span>{% endif %}{% else %}{{ v if v is not none else '' }}{% endif %}</td>
+{% endfor %}</tr>{% endfor %}</table></div>
+{% else %}<p class="muted">{{ empty }}</p>{% endif %}
+{% endmacro %}
