@@ -31,7 +31,11 @@ CREATE TABLE IF NOT EXISTS analytics_cache (
 );
 """
 
-KINDS = ("insights", "purchase_list", "bundles", "promotions", "slow_movers", "forecasts")
+# Fast results first, so the Insights page fills in within seconds of a
+# refresh; the two that fit a forecasting model per product (SARIMA when
+# statsmodels is installed - minutes on a real catalogue) run last.
+KINDS = ("insights", "bundles", "promotions", "slow_movers", "forecasts", "purchase_list")
+SLOW_KINDS = ("forecasts", "purchase_list")
 FORECAST_TOP_N = 12          # products shown with a forecast chart
 PURCHASE_LIST_MAX_PRODUCTS = 300  # cap the per-product model fits on a very large catalogue
 

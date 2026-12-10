@@ -326,6 +326,9 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
             def work():
                 try:
                     analytics.refresh_if_stale(d.db_path, max_age_hours=0)
+                except Exception:  # never die silently: the till's error log shows why
+                    import logging
+                    logging.getLogger("smartgrocer").exception("Insights refresh failed")
                 finally:
                     d.refreshing.clear()
             threading.Thread(target=work, daemon=True).start()

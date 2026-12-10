@@ -44,7 +44,9 @@ def shop():
     pid = conn.execute("SELECT product_id FROM stock_batches WHERE qty_remaining>3 LIMIT 1").fetchone()[0]
     pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)], payment_type="credit", customer_id=cid)
     expenses.add_expense(conn, category="Rent", amount=25000, paid_from="bank")
-    analytics.refresh(conn)
+    # Only the fast results here; the slow forecasting ones are exercised once,
+    # in test_analytics_refresh_computes_every_kind_without_errors.
+    analytics.refresh(conn, kinds=[k for k in analytics.KINDS if k not in analytics.SLOW_KINDS])
     server = DashboardServer(path, port=_free_port(), https=False)
     url = server.start()
     for _ in range(50):
@@ -165,12 +167,29 @@ def test_refresh_insights_runs_in_the_background(shop):
     b.login(3, "8642")
     _, html, _ = b.get("/insights")
     csrf = re.search(r'name="csrf" value="([^"]+)"', html).group(1)
-    before = analytics.read(shop["conn"], "bundles")["computed_at"]
-    time.sleep(1.1)
-    status, _ = b.post("/insights/refresh", {"csrf": csrf})
+    fast = [k for k in analytics.KINDS if k not in analytics.SLOW_KINDS]
+    before = {k: analytics.read(shop["conn"], k)["computed_at"] for k in fast}
+    time.sleep(1.1)  # computed_at has one-second resolution
+    status, html = b.post("/insights/refresh", {"csrf": csrf})
     assert status == 200
-    for _ in range(100):
-        if analytics.read(shop["conn"], "bundles")["computed_at"] != before:
+    # The fast results must be recomputed within seconds. The slow ones (one
+    # forecasting model per product) can take minutes when statsmodels is
+    # installed, so they are not waited for here; test_analytics_* cover them.
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if all(analytics.read(shop["conn"], k)["computed_at"] != before[k] for k in fast):
             break
-        time.sleep(0.2)
-    assert analytics.read(shop["conn"], "bundles")["computed_at"] != before
+        time.sleep(0.25)
+    assert all(analytics.read(shop["conn"], k)["computed_at"] != before[k] for k in fast)
+    for k in fast:
+        assert analytics.read(shop["conn"], k)["error"] is None, k
+
+
+def test_analytics_refresh_computes_every_kind_without_errors(shop):
+    result = analytics.refresh(shop["conn"], kinds=analytics.KINDS)
+    errors = {k: v for k, v in result.items() if isinstance(v, str)}
+    assert errors == {}
+    for k in analytics.KINDS:
+        cached = analytics.read(shop["conn"], k)
+        assert cached["computed_at"] and cached["error"] is None, k
+    assert analytics.read(shop["conn"], "bundles")["payload"]
