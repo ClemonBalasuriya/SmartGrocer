@@ -64,6 +64,12 @@ class InvoiceResult:
     cash_paid: float
     balance: float
     lines: list = field(default_factory=list)
+    # What was still to pay after loyalty points and vouchers (Phase 0).
+    amount_due: float | None = None
+    points_redeemed: int = 0
+    points_value: float = 0.0
+    voucher_value: float = 0.0
+    points_earned: int = 0
 
 
 def search_products(
@@ -565,6 +571,8 @@ def create_invoice(
     enforce_credit_limit: bool = True,
     terminal: str | None = None,
     loyalty_points_redeem: int = 0,
+    voucher_code: str | None = None,
+    voucher_amount: float | None = None,
 ) -> InvoiceResult:
     """Post a sale. Raises InsufficientStockError unless allow_backorder=True
     (backorder still sells, just without a batch reference / expiry deduction -
@@ -663,16 +671,25 @@ def create_invoice(
     tax_total = m.total(t for _, t in line_tax)
     net_total = m.money(net_total + tax_added)
 
-    loyalty_redeemed = 0.0
+    # Loyalty points and vouchers are tenders: they pay part of the bill and
+    # are recorded in invoice_payments. net_total stays the sum of the lines.
+    due = net_total
+    points_value, points_used, voucher_value = 0.0, 0, 0.0
+    if (loyalty_points_redeem or voucher_code) and getattr(conn, "_online", True) is False:
+        raise ValueError("Points and vouchers can only be used while this till is connected to the Main Till.")
     if loyalty_points_redeem:
         if customer_id is None:
-            raise ValueError("customer_id is required to redeem loyalty points.")
-        loyalty_redeemed = loyalty_module.redeem_value(conn, customer_id, loyalty_points_redeem)
-        if loyalty_redeemed <= 0:
-            raise ValueError("The loyalty points cannot be redeemed with the current settings.")
-        if loyalty_redeemed > net_total:
-            loyalty_redeemed = net_total
-        net_total = m.money(net_total - loyalty_redeemed)
+            raise ValueError("Choose the customer before redeeming loyalty points.")
+        points_value, points_used = loyalty_module.redemption_quote(conn, customer_id, loyalty_points_redeem, due)
+        due = m.money(due - points_value)
+    if voucher_code:
+        v = loyalty_module.check_voucher(conn, voucher_code)
+        voucher_value = m.money(min(m.money(voucher_amount) if voucher_amount else v["balance"], v["balance"], due))
+        if voucher_value <= 0:
+            raise ValueError("Nothing left to pay with the voucher.")
+        voucher_code = v["code"]
+    due = m.money(due - voucher_value)
+    redeemed_total = m.money(points_value + voucher_value)
 
     customer_tin = None
     if customer_id is not None and tax_total:
@@ -685,14 +702,22 @@ def create_invoice(
         total_paid = m.total(a for _, a in payments)
         credit_amount = m.total(a for meth, a in payments if meth == "credit")
         paid = m.money(total_paid - credit_amount)
-        balance = m.money(total_paid - net_total)
+        balance = m.money(total_paid - due)
         methods = {meth for meth, _ in payments}
+        if redeemed_total:
+            methods |= {loyalty_module.POINTS_METHOD} if points_value else set()
+            methods |= {loyalty_module.VOUCHER_METHOD} if voucher_value else set()
         payment_type = "mixed" if len(methods) > 1 else next(iter(methods))
     else:
-        paid = m.money(cash_paid) if cash_paid is not None else (net_total if payment_type != "credit" else 0.0)
-        balance = m.money(paid - net_total)
+        paid = m.money(cash_paid) if cash_paid is not None else (due if payment_type != "credit" else 0.0)
+        balance = m.money(paid - due)
         if payment_type == "credit":
-            credit_amount = m.money(net_total - paid)
+            credit_amount = m.money(due - paid)
+        if redeemed_total and (paid > 0 or credit_amount > 0):
+            payment_type = "mixed"
+        elif redeemed_total:
+            payment_type = loyalty_module.VOUCHER_METHOD if voucher_value and not points_value else (
+                loyalty_module.POINTS_METHOD if points_value and not voucher_value else "mixed")
 
     if credit_amount > 0:
         if customer_id is None:
@@ -701,8 +726,8 @@ def create_invoice(
             customers_module.check_credit_limit(conn, customer_id, credit_amount)
 
     if payments:
-        recorded_payments = payments
-    elif payment_type == "credit":
+        recorded_payments = list(payments)
+    elif credit_amount > 0 or (payment_type == "credit"):
         recorded_payments = []
         if paid > 0:
             recorded_payments.append(("cash", paid))
@@ -711,7 +736,15 @@ def create_invoice(
     else:
         # The amount recorded is what the shop RETAINS, not what was
         # tendered - change handed back leaves the same drawer.
-        recorded_payments = [(payment_type, m.money(min(paid, net_total)))]
+        simple_method = payment_type if payment_type not in ("mixed", loyalty_module.POINTS_METHOD,
+                                                              loyalty_module.VOUCHER_METHOD) else "cash"
+        recorded_payments = [(simple_method, m.money(min(paid, due)))]
+    if points_value:
+        recorded_payments.append((loyalty_module.POINTS_METHOD, points_value))
+    if voucher_value:
+        recorded_payments.append((loyalty_module.VOUCHER_METHOD, voucher_value))
+    paid = m.money(paid + redeemed_total)   # invoices.cash_paid = everything except credit
+    points_earned = loyalty_module.points_for_purchase(conn, customer_id, due)
 
     # ---- 3. Write everything in one transaction. ----
     command_payload = {
@@ -720,6 +753,8 @@ def create_invoice(
         "price_tier": price_tier, "payment_type": payment_type, "customer_name": customer_name,
         "customer_id": customer_id, "cash_paid": cash_paid, "payments": payments,
         "txn_uuid": txn_uuid, "sold_at": sold_at, "terminal": terminal,
+        "loyalty_points_redeem": loyalty_points_redeem, "voucher_code": voucher_code,
+        "voucher_amount": voucher_value or None,
     }
     scope = getattr(conn, "command_scope", None)
     try:
@@ -756,23 +791,15 @@ def create_invoice(
                     "UPDATE customers SET credit_balance = ROUND(credit_balance + ?, 2) WHERE id=?",
                     (credit_amount, customer_id),
                 )
-            if loyalty_points_redeem:
-                loyalty_module.redeem_points(
-                    conn,
-                    customer_id=customer_id,
-                    invoice_id=invoice_id,
-                    txn_uuid=txn_uuid,
-                    points=loyalty_points_redeem,
-                )
-            earned = loyalty_module.points_for_purchase(conn, customer_id, net_total)
-            if customer_id is not None and earned:
-                loyalty_module.earn_points(
-                    conn,
-                    customer_id=customer_id,
-                    invoice_id=invoice_id,
-                    txn_uuid=txn_uuid,
-                    points=earned,
-                )
+            if points_used:
+                loyalty_module.redeem_points(conn, customer_id=customer_id, invoice_id=invoice_id,
+                                             txn_uuid=txn_uuid, points=points_used)
+            if voucher_value:
+                loyalty_module.apply_voucher(conn, code=voucher_code, invoice_id=invoice_id,
+                                             txn_uuid=txn_uuid, amount=voucher_value)
+            if customer_id is not None and points_earned:
+                loyalty_module.earn_points(conn, customer_id=customer_id, invoice_id=invoice_id,
+                                           txn_uuid=txn_uuid, points=points_earned)
             conn.commit()
     except BaseException:
         _safe_rollback(conn)
@@ -781,7 +808,8 @@ def create_invoice(
     return InvoiceResult(
         invoice_id=invoice_id, invoice_no=invoice_no, subtotal=subtotal,
         discount=discount_total, net_total=net_total, cash_paid=paid,
-        balance=balance, lines=item_rows,
+        balance=balance, lines=item_rows, amount_due=due, points_redeemed=points_used,
+        points_value=points_value, voucher_value=voucher_value, points_earned=points_earned,
     )
 
 
@@ -824,6 +852,9 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: int, staff_id: int | None
                 "UPDATE customers SET credit_balance = ROUND(credit_balance - ?, 2) WHERE id=?",
                 (credit_charged, inv["customer_id"]),
             )
+        # Points earned are taken back; points and voucher money spent are given back.
+        loyalty_module.reverse_by_invoice(conn, invoice_id, reason=f"Void {inv['invoice_no']}")
+        loyalty_module.restore_voucher_for_invoice(conn, invoice_id, 1.0, reason=f"Void {inv['invoice_no']}")
         conn.execute("UPDATE invoices SET voided=1 WHERE id=?", (invoice_id,))
         conn.execute(
             "INSERT INTO invoice_voids (invoice_id, uuid, voided_at, staff_id, reason) VALUES (?,?,?,?,?)",
@@ -949,21 +980,36 @@ def return_items(
         if not refunds:
             raise ValueError("Nothing to return - choose at least one item and a quantity above zero.")
         conn.execute("UPDATE credit_notes SET amount=? WHERE id=?", (total_refund, credit_note_id))
-        loyalty_module.reverse_by_invoice(conn, invoice_id, reason="Invoice return/refund")
+        # Loyalty: take back the share of earned points, give back the share
+        # of points/voucher used. The part of the bill that was paid with
+        # points or a voucher goes back there, not out of the drawer.
+        all_back = all(v <= m.QTY_EPSILON for v in returnable.values())
+        fraction = 1.0 if all_back else (float(total_refund) / float(inv["net_total"]) if inv["net_total"] else 0.0)
+        tenders = {r["method"]: r["a"] for r in conn.execute(
+            "SELECT method, SUM(amount) a FROM invoice_payments WHERE invoice_id=? GROUP BY method", (invoice_id,))}
+        note_ref = f"Return {note_no}"
+        loyalty_module.reverse_fraction(conn, invoice_id, fraction, reason=note_ref)
+        voucher_back = loyalty_module.restore_voucher_for_invoice(conn, invoice_id, fraction, reason=note_ref)
+        points_back_value = m.money(float(tenders.get(loyalty_module.POINTS_METHOD) or 0) * fraction)
+        redeemed_back = min(total_refund, m.money(voucher_back + points_back_value))
+        money_refund = m.money(total_refund - redeemed_back)
         # If the original sale had a credit portion, reduce the customer's
         # outstanding balance by the refunded amount rather than handing back cash.
         if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):
             credit_charged = m.money(inv["net_total"] - inv["cash_paid"])
-            if credit_charged > 0:
+            if credit_charged > 0 and money_refund > 0:
                 conn.execute(
                     "UPDATE customers SET credit_balance = ROUND(credit_balance - ?, 2) WHERE id=?",
-                    (min(total_refund, credit_charged), inv["customer_id"]),
+                    (min(money_refund, credit_charged), inv["customer_id"]),
                 )
         conn.commit()
     except BaseException:
         _safe_rollback(conn)
         raise
-    return total_refund
+    # Money to hand back (or take off the customer's credit). Equal to the
+    # credit note amount unless part of the sale was paid with points or a
+    # voucher - that part was put back on the points/voucher above.
+    return money_refund
 
 
 # ---------------------------------------------------------------------------

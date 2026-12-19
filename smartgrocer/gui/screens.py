@@ -1666,6 +1666,13 @@ class POSScreen(BaseScreen):
         ctk.CTkEntry(sale_body, textvariable=self.loyalty_points_var, width=120, height=32,
                      placeholder_text="0", font=ctk.CTkFont(family="Segoe UI", size=11)
                      ).grid(row=5, column=0, sticky="ew")
+        ctk.CTkLabel(sale_body, text="Voucher code:", text_color=theme.TEXT_MUTED,
+                     font=ctk.CTkFont(family="Segoe UI", size=10)).grid(row=4, column=1,
+                                                                          sticky="w", padx=(8, 0), pady=(8, 0))
+        self.voucher_code_var = tk.StringVar(value="")
+        ctk.CTkEntry(sale_body, textvariable=self.voucher_code_var, width=140, height=32,
+                     placeholder_text="SG-XXXXX-XXXXXX", font=ctk.CTkFont(family="Segoe UI", size=11)
+                     ).grid(row=5, column=1, sticky="ew", padx=(8, 0))
 
         sale_body.grid_columnconfigure(0, weight=1)
         sale_body.grid_columnconfigure(1, weight=1)
@@ -2872,6 +2879,7 @@ class POSScreen(BaseScreen):
                 payment_type=payment_type, customer_name=customer_row["name"] if customer_row else "Walk-in",
                 customer_id=customer_row["id"] if customer_row else None, cash_paid=cash_paid, payments=payments,
                 loyalty_points_redeem=redeem_points,
+                voucher_code=self.voucher_code_var.get().strip() or None,
             )
         except pos.InsufficientStockError as e:
             messagebox.showerror("Insufficient stock", str(e))
@@ -2884,6 +2892,7 @@ class POSScreen(BaseScreen):
             return
 
         self.loyalty_points_var.set("0")
+        self.voucher_code_var.set("")
 
         # ── POST-SALE: save receipt then show cash-tendered / confirmation ──
         try:

@@ -2,7 +2,10 @@
 
 from pathlib import Path
 
-from fastapi.testclient import TestClient
+import pytest
+
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
 
 from smartgrocer import db
 from smartgrocer.api.main import create_app
@@ -57,3 +60,14 @@ def test_inventory_summary_requires_valid_token(tmp_path):
     )
     assert response.status_code == 200
     assert "stock_value" in response.json()["data"]
+
+
+def test_integrity_check_needs_owner_and_docs_are_hidden(tmp_path):
+    client, _ = _client(tmp_path)
+    assert client.get("/api/system/integrity").status_code == 401
+    assert client.get("/api/docs").status_code == 404
+    assert client.get("/api/openapi.json").status_code == 404
+    owner = client.post("/api/auth/login", json={"staff_id": 3, "pin": "1234"})
+    token = owner.json()["data"]["access_token"]
+    r = client.get("/api/system/integrity", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.json()["data"]["integrity"] == "ok"

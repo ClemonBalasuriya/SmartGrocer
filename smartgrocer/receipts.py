@@ -67,16 +67,35 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: 
     lines.append(f"{'NET TOTAL':<28}{inv['net_total']:>10.2f}")
     lines.append("-" * w)
     for p in payments:
-        lines.append(f"{p['method'].capitalize():<28}{p['amount']:>10.2f}")
+        label = {"points": "Loyalty points", "voucher": "Voucher", "bank": "Bank transfer",
+                 "qr": "LankaQR"}.get(p["method"], p["method"].capitalize())
+        lines.append(f"{label:<28}{p['amount']:>10.2f}")
     if inv["balance"] > 0.01:
         lines.append(f"{'Change':<28}{inv['balance']:>10.2f}")
     tax_lines = _tax_summary_lines(conn, invoice_id, w)
     if tax_lines:
         lines.append("-" * w)
         lines.extend(tax_lines)
+    lines.extend(_loyalty_lines(conn, inv, w))
     lines.append("=" * w)
     lines.append("Thank you for shopping with us!".center(w))
     return "\n".join(lines)
+
+
+def _loyalty_lines(conn, inv, w: int) -> list[str]:
+    """Points earned on this sale and the customer's balance (only when the
+    shop uses loyalty points and the sale has a named customer)."""
+    try:
+        from . import loyalty
+        if inv["customer_id"] is None or not loyalty.settings(conn)["loyalty_enabled"]:
+            return []
+        earned = conn.execute(
+            "SELECT COALESCE(SUM(points),0) FROM loyalty_ledger WHERE invoice_id=? AND entry_type='earn'",
+            (inv["id"],)).fetchone()[0]
+        return ["-" * w, f"{'Points earned':<28}{int(earned):>10,}",
+                f"{'Points balance':<28}{loyalty.balance(conn, inv['customer_id']):>10,}"]
+    except Exception:
+        return []
 
 
 def _tax_summary_lines(conn, invoice_id: int, w: int) -> list[str]:

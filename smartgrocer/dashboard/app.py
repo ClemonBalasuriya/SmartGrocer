@@ -35,7 +35,6 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 from starlette.routing import Mount, Route
 
 from .. import cash_drawer, db as db_module, reports, staff as staff_module
-from ..api.main import create_app as create_api_app
 from . import analytics, charts, kpis
 
 TEMPLATES = Environment(loader=FileSystemLoader(str(Path(__file__).parent / "templates")),
@@ -141,6 +140,18 @@ def _guard(page: str):
             return await fn(request)
         return handler
     return wrap
+
+
+def _optional_api(db_path):
+    """The REST API (smartgrocer.api) needs FastAPI. Without it the
+    dashboard still runs - only /api/* is missing."""
+    try:
+        from ..api.main import create_app as create_api_app
+    except ImportError:
+        import logging
+        logging.getLogger("smartgrocer").info("FastAPI not installed - dashboard runs without /api")
+        return None
+    return create_api_app(db_path)
 
 
 def create_app(db_path: Path | str, *, secret_key: str | None = None, https: bool = True,
@@ -439,8 +450,10 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
         Route("/insights", insights), Route("/insights/refresh", refresh_insights, methods=["POST"]),
         Route("/accounts", accounts), Route("/finance", finance), Route("/staff", staff_page),
         Route("/export/{name}.csv", export),
-        Mount("/", app=create_api_app(db_path)),
     ]
+    api_app = _optional_api(db_path)
+    if api_app is not None:
+        routes.append(Mount("/", app=api_app))
     middleware = [Middleware(SessionMiddleware, secret_key=secret_key or secrets.token_hex(32),
                              session_cookie="sg_dash", https_only=https, same_site="strict",
                              max_age=12 * 3600)]

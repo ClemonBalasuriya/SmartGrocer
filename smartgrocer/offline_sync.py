@@ -78,7 +78,7 @@ from . import netclient
 # would make every refresh slow on a shop with a year of real data and
 # isn't needed for the till to keep functioning through an outage.
 _REFERENCE_TABLES = ["products", "staff", "customers", "offers", "suppliers", "shop_settings", "stock_batches",
-                     "tax_rates", "product_barcodes"]
+                     "tax_rates", "product_barcodes", "loyalty_ledger"]
 
 # Outbox rows. kind='sale' rows carry a whole sale as a JSON command and are
 # replayed through pos.create_invoice on the Main Till (core-hardening, Dec
@@ -437,6 +437,9 @@ class OfflineConnection:
             sold_at=payload.get("sold_at"),
             invoice_no_hint=payload.get("local_invoice_no"),
             terminal=payload.get("terminal"),
+            loyalty_points_redeem=payload.get("loyalty_points_redeem") or 0,
+            voucher_code=payload.get("voucher_code"),
+            voucher_amount=payload.get("voucher_amount"),
         )
         return result.invoice_no
 

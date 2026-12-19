@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from pathlib import Path
 
 from fastapi import Depends, Header, HTTPException, Request, status
 
-from .. import db
 from .security import resolve_session
 
 
 def get_db(request: Request) -> Iterator:
-    conn = db.get_conn(request.app.state.db_path)
-    conn.row_factory = __import__("sqlite3").Row
+    """Read-only connection (SQLite mode=ro), like the owner dashboard: the
+    API can never change shop data, whatever a request asks for."""
+    path = Path(request.app.state.db_path)
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
     try:
         yield conn
     finally:

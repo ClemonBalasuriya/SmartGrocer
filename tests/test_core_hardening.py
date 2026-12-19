@@ -83,7 +83,8 @@ def test_loyalty_earn_redeem_and_return_reversal():
         customer_id=customer_id,
         loyalty_points_redeem=100,
     )
-    assert second.net_total == 240.0
+    assert second.net_total == 250.0      # the invoice is still the sum of its lines
+    assert second.amount_due == 240.0     # 100 points paid LKR 10 of it
     assert loyalty.balance(conn, customer_id) == 390
 
     pos.return_items(conn, second.invoice_id, [(pid, second.lines[0][1], 1)], reason="Test return")
