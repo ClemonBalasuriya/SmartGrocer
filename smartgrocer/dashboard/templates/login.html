@@ -1,6 +1,6 @@
 {% extends "base.html" %}{% block body %}
 <section style="max-width:380px;margin:40px auto">
-<h1>SmartGrocer owner dashboard</h1><p class="sub">Log in with your till PIN (Owner or Admin).</p>
+<h1>SmartGrocer owner dashboard</h1><p class="sub">Log in with your till PIN (Owner, Admin, Manager or Accountant).</p>
 {% if error %}<p class="pill bad">{{ error }}</p>{% endif %}
 <form method="post" action="/login">
 <input type="hidden" name="csrf" value="{{ csrf }}">

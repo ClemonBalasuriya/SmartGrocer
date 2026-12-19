@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Loyalty</h1><p class="sub">Members, points, tiers and vouchers.{% if not L.enabled %} <span class="pill warn">Loyalty points are switched off (till: Customers → Loyalty Settings)</span>{% endif %}</p>
+{{ filter(start, end_incl, 'loyalty') }}
+<div class="cards">
+{% for name, n in L.tiers.items() %}<div class="card"><div class="k">{{ name|capitalize }}</div><div class="v">{{ n }}</div><div class="n">members</div></div>{% endfor %}
+<div class="card"><div class="k">Member sales share</div><div class="v good">{{ L.member_share }}%</div><div class="n">of sales this period</div></div>
+<div class="card"><div class="k">Points earned</div><div class="v">{{ "{:,}".format(L.earned) }}</div><div class="n">redeemed {{ "{:,}".format(L.redeemed) }}</div></div>
+<div class="card"><div class="k">Points owed</div><div class="v warn">{{ money(L.points_liability) }}</div><div class="n">{{ "{:,}".format(L.points_out) }} unspent points, at redemption value</div></div>
+<div class="card"><div class="k">Vouchers owed</div><div class="v warn">{{ money(L.voucher_liability) }}</div><div class="n">live voucher balances</div></div>
+</div>
+<section><h2>Top customers</h2>{{ table(L.top, [('name','Customer',''),('tier','Tier',''),('visits','Visits','num'),('spend','Spend','money')], 'No member sales in this period.') }}</section>
+<section><h2>Birthdays in the next 7 days</h2>{{ table(L.birthdays, [('name','Customer',''),('phone','Phone',''),('birthday','Birthday','')], 'No birthdays this week.') }}</section>
+<p><a class="btn" href="/reports/loyalty.xlsx?start={{ start }}&end={{ end_incl }}">Points report (Excel)</a> <a class="btn light" href="/reports/vouchers.pdf">Vouchers (PDF)</a></p>
+{% endblock %}

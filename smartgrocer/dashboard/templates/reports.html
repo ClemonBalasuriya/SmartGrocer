@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% from "_macros.html" import filter %}{% block body %}
+<h1>Reports</h1><p class="sub">Every report as Excel, PDF or CSV for the dates you choose.</p>
+{{ filter(start, end_incl, 'reports') }}
+<section><div class="tw"><table><tr><th>Report</th><th>Download</th></tr>
+{% for key, label in items %}<tr><td>{{ label }}</td><td>
+<a class="btn" href="/reports/{{ key }}.xlsx?start={{ start }}&end={{ end_incl }}">Excel</a>
+<a class="btn light" href="/reports/{{ key }}.pdf?start={{ start }}&end={{ end_incl }}">PDF</a>
+<a class="btn light" href="/reports/{{ key }}.csv?start={{ start }}&end={{ end_incl }}">CSV</a></td></tr>{% endfor %}
+</table></div></section>
+{% endblock %}

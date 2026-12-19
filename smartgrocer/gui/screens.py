@@ -4980,6 +4980,9 @@ class ReportsScreen(BaseScreen):
         styled_button(drawer_row, "X Report", lambda: open_x_report(self), kind="secondary").pack(side="left", padx=4)
         styled_button(drawer_row, "Past Z Reports", lambda: open_z_report_picker(self),
                       kind="secondary").pack(side="left", padx=4)
+        ctk.CTkLabel(drawer_row, text="   Reports:", text_color=theme.TEXT_MUTED).pack(side="left", padx=(12, 6))
+        styled_button(drawer_row, "Export (Excel / PDF / CSV)", lambda: open_export_dialog(self),
+                      kind="primary").pack(side="left", padx=4)
 
         self.cashier_row = ctk.CTkFrame(self, fg_color="transparent")
         ctk.CTkLabel(self.cashier_row, text="Staff:", text_color=theme.TEXT_DARK).pack(side="left", padx=(12, 4))
@@ -8484,3 +8487,62 @@ class PurchaseOrdersScreen(BaseScreen):
         pay = "credit" if messagebox.askyesno("Payment", "Not paid yet (on credit)?\nNo = paid in cash now", parent=self) else "cash"
         self._run(lambda: purchase_orders.receive_against_po(self.conn, po, lines, staff_id=staff_id,
                                                              payment_method=pay, supplier_invoice_no=inv))
+
+
+
+def open_export_dialog(parent) -> None:
+    """Any report from report_catalog, for any dates, as Excel, PDF or CSV."""
+    staff_id = _logged_in_staff(parent)
+    if staff_id is None:
+        return
+    from .. import exports, report_catalog
+    conn = parent.conn
+    items = [(k, label) for k, (label, _fn, perm) in report_catalog.CATALOG.items()
+             if permissions_module.can(conn, staff_id, perm)]
+    if not items or not permissions_module.can(conn, staff_id, "reports.export"):
+        messagebox.showwarning("Not allowed", "Your role can't export reports.", parent=parent)
+        return
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Export a report")
+    fit_dialog(dialog, 400, 360)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    labels = [lab for _, lab in items]
+    rep_var = tk.StringVar(value=labels[0])
+    ctk.CTkOptionMenu(dialog, values=labels, variable=rep_var, width=300).pack(pady=(16, 8))
+    start_default, end_default = report_catalog.default_range(30)
+    from datetime import date as _date, timedelta as _td
+    start_var = tk.StringVar(value=start_default)
+    end_var = tk.StringVar(value=(_date.fromisoformat(end_default) - _td(days=1)).isoformat())
+    for text, var in (("From (YYYY-MM-DD)", start_var), ("To (YYYY-MM-DD)", end_var)):
+        ctk.CTkLabel(dialog, text=text, text_color=theme.TEXT_DARK).pack()
+        ctk.CTkEntry(dialog, textvariable=var, width=200).pack(pady=(0, 6))
+    fmt_var = tk.StringVar(value="xlsx")
+    ctk.CTkSegmentedButton(dialog, values=["xlsx", "pdf", "csv"], variable=fmt_var).pack(pady=8)
+
+    def go():
+        key = items[labels.index(rep_var.get())][0]
+        try:
+            start = _date.fromisoformat(start_var.get().strip()).isoformat()
+            end_incl = _date.fromisoformat(end_var.get().strip())
+        except ValueError:
+            messagebox.showerror("Dates", "Use YYYY-MM-DD.", parent=dialog)
+            return
+        end = (end_incl + _td(days=1)).isoformat()
+        fmt = fmt_var.get()
+        path = filedialog.asksaveasfilename(parent=dialog, defaultextension=f".{fmt}",
+                                            initialfile=f"{key}_{start}_{end_incl.isoformat()}.{fmt}",
+                                            filetypes=[(fmt.upper(), f"*.{fmt}")])
+        if not path:
+            return
+        try:
+            rep = report_catalog.run(conn, key, start, end)
+            data, _media = exports.export(rep, fmt, period=f"{start} to {end_incl.isoformat()}")
+            Path(path).write_bytes(data)
+        except Exception as e:
+            messagebox.showerror("Not exported", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Saved", f"Saved {Path(path).name} ({len(rep[2])} rows).", parent=dialog)
+        dialog.destroy()
+
+    styled_button(dialog, "Export", go, kind="success").pack(pady=10)

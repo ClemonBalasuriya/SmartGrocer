@@ -1,0 +1,8 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table, filter %}{% block body %}
+<h1>Promotions</h1><p class="sub">What each promotion gave away and what it brought in. Rules are set up on the till (Promo Rules).</p>
+{{ filter(start, end_incl, 'promotions') }}
+<section>{{ chart|safe }}</section>
+<section><h2>Results</h2>{{ table(perf, [('name','Promotion',''),('kind_label','Type',''),('sales','Sales','num'),('discount','Discount given','money'),('revenue','Revenue of those sales','money')], 'No promotions used in this period.') }}</section>
+<section><h2>All rules</h2>{{ table(rules, [('name','Name',''),('kind','Type',''),('starts_at','From',''),('ends_at','To',''),('time_from','Time from',''),('time_to','Time to',''),('priority','Priority','num'),('active','On','num')], 'No promotion rules yet.') }}</section>
+<p><a class="btn" href="/reports/promotions.xlsx?start={{ start }}&end={{ end_incl }}">Download (Excel)</a></p>
+{% endblock %}

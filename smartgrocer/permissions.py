@@ -74,8 +74,11 @@ _STOCK = {"stock.receive", "stock.adjust", "stock.write_off", "stock.take", "pro
           "purchase.order", "reports.view"}
 _ACCOUNTANT = {"reports.view", "reports.export", "dashboard.finance", "supplier.pay", "expense.add",
                "expense.void", "customer.credit_limit", "drawer.close_day"}
-_MANAGER = _SUPERVISOR | _STOCK | _ACCOUNTANT | {"sale.below_cost", "stock.approve", "purchase.approve",
-                                                 "promotion.manage", "customer.loyalty", "backup.make"}
+# Profit, expenses and payables stay with the Owner and the Accountant unless the
+# Owner gives them to another role (as in 2.0, where only the Owner saw them).
+_MANAGER = (_SUPERVISOR | _STOCK | _ACCOUNTANT | {"sale.below_cost", "stock.approve", "purchase.approve",
+                                                  "promotion.manage", "customer.loyalty", "backup.make"}
+            ) - {"dashboard.finance"}
 # Admin keeps everything it had in 2.0, plus the new day-to-day permissions.
 _ADMIN = _MANAGER | {"staff.manage", "audit.view"}
 _OWNER = set(PERMISSIONS)

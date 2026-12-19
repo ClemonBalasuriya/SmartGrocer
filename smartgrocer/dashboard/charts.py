@@ -84,6 +84,13 @@ def line_chart(labels: list[str], series: dict[str, list[float]], *, title: str 
             dash = ' stroke-dasharray="5 4"' if "forecast" in name.lower() else ""
             parts.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="{PALETTE[idx % len(PALETTE)]}" '
                          f'stroke-width="2"{dash}/>')
+        # Hover a point to see its value (3.0) - plain SVG titles, no script needed.
+        for i, v in enumerate(vals):
+            if v is not None and len(vals) <= 400:
+                lab = labels[i] if i < len(labels) else ""
+                parts.append(f'<circle cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.5" class="pt" '
+                             f'fill="{PALETTE[idx % len(PALETTE)]}"><title>{escape(str(lab))} · {escape(name)}: '
+                             f'{v:,.2f}</title></circle>')
     if legend:  # its own row under the title, never on top of it
         lx, ly = left, (22 if title else 6)
         for idx, name in enumerate(series):
@@ -112,7 +119,8 @@ def bar_chart(items: list[tuple[str, float]], *, title: str = "", max_items: int
         color = PALETTE[0] if v >= 0 else PALETTE[4]
         short = label if len(label) <= 20 else label[:19] + "…"
         parts.append(f'<text x="{label_w - 8}" y="{yy + 16}" class="ax" text-anchor="end">{escape(short)}</text>')
-        parts.append(f'<rect x="{label_w}" y="{yy + 4}" width="{bw:.1f}" height="{row_h - 10}" rx="3" fill="{color}"/>')
+        parts.append(f'<rect x="{label_w}" y="{yy + 4}" width="{bw:.1f}" height="{row_h - 10}" rx="3" fill="{color}">'
+                     f'<title>{escape(label)}: {v:,.2f}</title></rect>')
         parts.append(f'<text x="{label_w + bw + 6:.1f}" y="{yy + 16}" class="ax">{_fmt(v)}</text>')
     parts.append("</svg>")
     return "".join(parts)
@@ -138,7 +146,8 @@ def column_chart(labels: list[str], values: list[float], *, title: str = "", hei
     for i, (label, v) in enumerate(zip(labels, values)):
         x0 = left + pw * i / n + (pw / n - bw) / 2
         bh = ph * v / ymax
-        parts.append(f'<rect x="{x0:.1f}" y="{top + ph - bh:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2" fill="{PALETTE[0]}"/>')
+        parts.append(f'<rect x="{x0:.1f}" y="{top + ph - bh:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2" '
+                     f'fill="{PALETTE[0]}"><title>{escape(str(label))}: {v:,.2f}</title></rect>')
         if n <= 12 or i % 2 == 0:
             parts.append(f'<text x="{x0 + bw / 2:.1f}" y="{h - 7}" class="ax" text-anchor="middle">{escape(label)}</text>')
     parts.append("</svg>")

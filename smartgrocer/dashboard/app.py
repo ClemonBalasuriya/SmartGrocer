@@ -35,18 +35,36 @@ from starlette.responses import HTMLResponse, PlainTextResponse, RedirectRespons
 from starlette.routing import Mount, Route
 
 from .. import cash_drawer, db as db_module, reports, staff as staff_module
-from . import analytics, charts, kpis
+from . import analytics, charts, extra, kpis
 
 TEMPLATES = Environment(loader=FileSystemLoader(str(Path(__file__).parent / "templates")),
                         autoescape=select_autoescape(["html"]))
 
 PAGES = [("today", "Today"), ("sales", "Sales"), ("stock", "Stock"), ("products", "Products"),
-         ("insights", "Insights"), ("accounts", "Accounts"), ("finance", "Finance"), ("staff", "Staff")]
+         ("purchasing", "Purchasing"), ("loyalty", "Loyalty"), ("promotions", "Promotions"),
+         ("insights", "Insights"), ("accounts", "Accounts"), ("finance", "Finance"), ("reports", "Reports"),
+         ("staff", "Staff")]
+PAGE_ICONS = {"today": "◎", "sales": "₨", "stock": "▦", "products": "◈", "purchasing": "⇩", "loyalty": "★",
+              "promotions": "%", "insights": "✦", "accounts": "☰", "finance": "Σ", "reports": "⎙", "staff": "☺"}
+# 2.0 rules (kept when no permission table can be read): Admin sees today/stock/products.
 PAGE_ROLES = {"today": {"owner", "admin"}, "stock": {"owner", "admin"}, "products": {"owner", "admin"}}
+# 3.0: which permission opens each page (Owner -> Role Permissions can change who has it).
+PAGE_PERMISSION = {"today": "reports.view", "sales": "dashboard.finance", "stock": "stock.adjust",
+                   "products": "reports.view", "purchasing": "purchase.order", "loyalty": "customer.loyalty",
+                   "promotions": "promotion.manage", "insights": "dashboard.finance", "accounts": "dashboard.finance",
+                   "finance": "dashboard.finance", "reports": "reports.export", "staff": "settings.permissions"}
 IDLE_MINUTES = 30
 
 
-def page_allowed(page: str, role: str) -> bool:
+def page_allowed(page: str, role: str, conn=None) -> bool:
+    if role == "owner":
+        return True
+    if conn is not None:
+        try:
+            from .. import permissions
+            return permissions.role_allows(conn, role, PAGE_PERMISSION.get(page, "settings.permissions"))
+        except Exception:
+            pass
     return role in PAGE_ROLES.get(page, {"owner"})
 
 
@@ -93,9 +111,16 @@ class Dashboard:
 
     def render(self, request: Request, name: str, **ctx) -> HTMLResponse:
         user = request.session.get("user")
-        nav = [(k, label) for k, label in PAGES if user and page_allowed(k, user["role"])]
+        nav, alert_list = [], []
+        if user:
+            conn = self.ro()
+            try:
+                nav = [(k, label) for k, label in PAGES if page_allowed(k, user["role"], conn)]
+                alert_list = extra.alerts(conn)
+            finally:
+                conn.close()
         html = TEMPLATES.get_template(name).render(
-            user=user, nav=nav, now=datetime.now().strftime("%d %b %Y %H:%M"),
+            user=user, nav=nav, icons=PAGE_ICONS, alerts=alert_list, now=datetime.now().strftime("%d %b %Y %H:%M"),
             csrf=self.csrf(request), **ctx)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
@@ -134,7 +159,13 @@ def _guard(page: str):
                 request.session.clear()
                 return RedirectResponse("/login?expired=1", status_code=303)
             request.session["seen"] = datetime.now().isoformat(timespec="seconds")
-            if not page_allowed(page, user["role"]):
+            dash = request.app.state.dashboard
+            conn = dash.ro()
+            try:
+                allowed = page_allowed(page, user["role"], conn)
+            finally:
+                conn.close()
+            if not allowed:
                 return HTMLResponse("<p>Only the Owner can see this page. <a href='/'>Back</a></p>", status_code=403)
             request.state.page = page
             return await fn(request)
@@ -162,9 +193,12 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
     async def login(request: Request):
         conn = d.ro()
         try:
-            staff_rows = conn.execute(
-                "SELECT id, name, role FROM staff WHERE active=1 AND role IN ('owner','admin') ORDER BY role DESC, name"
-            ).fetchall()
+            # Anyone whose role opens at least one dashboard page (Owner and Admin by default;
+            # Manager, Accountant and Stock Manager too in 3.0).
+            staff_rows = [r for r in conn.execute(
+                "SELECT id, name, role FROM staff WHERE active=1 AND role <> 'cashier' ORDER BY "
+                "CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, name").fetchall()
+                if any(page_allowed(k, r["role"], conn) for k, _ in PAGES)]
         finally:
             conn.close()
         error = "Your session ended after 30 minutes without use. Please log in again." \
@@ -409,6 +443,80 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
         finally:
             conn.close()
 
+    @_guard("loyalty")
+    async def loyalty_view(request: Request):
+        start, end, end_incl = d.dates(request)
+        conn = d.ro()
+        try:
+            return d.render(request, "loyalty.html", title="Loyalty", page="loyalty", start=start,
+                            end_incl=end_incl, L=extra.loyalty_page(conn, start, end))
+        finally:
+            conn.close()
+
+    @_guard("promotions")
+    async def promotions_view(request: Request):
+        start, end, end_incl = d.dates(request)
+        conn = d.ro()
+        try:
+            from .. import promotions_engine
+            perf = promotions_engine.performance(conn, start, end)
+            rules = [dict(r) for r in promotions_engine.list_rules(conn)]
+            return d.render(request, "promotions.html", title="Promotions", page="promotions", start=start,
+                            end_incl=end_incl, perf=perf, rules=rules,
+                            chart=charts.bar_chart([(r["name"], r["discount"]) for r in perf if r["discount"]],
+                                                   title="Discount given (LKR)"))
+        finally:
+            conn.close()
+
+    @_guard("purchasing")
+    async def purchasing_view(request: Request):
+        conn = d.ro()
+        try:
+            return d.render(request, "purchasing.html", title="Purchasing", page="purchasing",
+                            P=extra.purchasing_page(conn))
+        finally:
+            conn.close()
+
+    @_guard("reports")
+    async def reports_view(request: Request):
+        start, end, end_incl = d.dates(request)
+        from .. import report_catalog
+        user = request.session["user"]
+        conn = d.ro()
+        try:
+            from .. import permissions
+            items = [(k, label) for k, (label, _fn, perm) in report_catalog.CATALOG.items()
+                     if user["role"] == "owner" or permissions.role_allows(conn, user["role"], perm)]
+        finally:
+            conn.close()
+        return d.render(request, "reports.html", title="Reports", page="reports", start=start, end_incl=end_incl,
+                        items=items)
+
+    async def report_file(request: Request):
+        key, fmt = request.path_params["key"], request.path_params["fmt"]
+        from .. import exports, report_catalog
+        if key not in report_catalog.CATALOG or fmt not in exports.FORMATS:
+            return PlainTextResponse("Unknown report", status_code=404)
+
+        @_guard("reports")
+        async def inner(req: Request):
+            user = req.session["user"]
+            start, end, end_incl = d.dates(req)
+            conn = d.ro()
+            try:
+                from .. import permissions
+                perm = report_catalog.CATALOG[key][2]
+                if user["role"] != "owner" and not permissions.role_allows(conn, user["role"], perm):
+                    return PlainTextResponse("Not allowed", status_code=403)
+                rep = report_catalog.run(conn, key, start, end)
+            finally:
+                conn.close()
+            data, media = exports.export(rep, fmt, period=f"{start} to {end_incl}")
+            return Response(data, media_type=media, headers={
+                "Content-Disposition": f'attachment; filename="{key}_{start}_{end_incl}.{fmt}"',
+                "Cache-Control": "no-store"})
+        return await inner(request)
+
     # ----------------------------------------------------------- export --
     EXPORTS = {
         "daily_sales": ("sales", lambda c, s, e: kpis.daily_series(c, s, e)),
@@ -450,6 +558,8 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
         Route("/insights", insights), Route("/insights/refresh", refresh_insights, methods=["POST"]),
         Route("/accounts", accounts), Route("/finance", finance), Route("/staff", staff_page),
         Route("/export/{name}.csv", export),
+        Route("/loyalty", loyalty_view), Route("/promotions", promotions_view), Route("/purchasing", purchasing_view),
+        Route("/reports", reports_view), Route("/reports/{key}.{fmt}", report_file),
     ]
     api_app = _optional_api(db_path)
     if api_app is not None:

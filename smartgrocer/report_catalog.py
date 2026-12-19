@@ -1,0 +1,272 @@
+"""SmartGrocer 3.0 - every report in one list (Phase 8).
+
+Each report returns (title, columns, rows): columns are (key, label, kind)
+with kind '' (text), 'money', 'num' or 'int'. The same report can then be
+shown on the owner dashboard, printed, or exported as Excel, PDF or CSV
+(exports.py), so all three always show the same numbers.
+
+Reports only read the database. Who may run which report is decided by
+the permission given with each entry (permissions.py).
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+
+from . import money as m
+
+Report = tuple[str, list[tuple[str, str, str]], list[dict]]
+
+
+def _has(conn, table: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def sales_by_day(conn, start, end) -> Report:
+    from .dashboard import kpis
+    rows = kpis.daily_series(conn, start, end)
+    cols = [(k, k.replace("_", " ").capitalize(), "money" if k not in ("day", "invoices", "date") else
+             ("int" if k == "invoices" else "")) for k in (rows[0].keys() if rows else ["day"])]
+    return "Sales by day", cols, rows
+
+
+def sales_by_product(conn, start, end) -> Report:
+    from .dashboard import kpis
+    rows = kpis.top_products(conn, start, end, 5000)
+    cols = [(k, k.replace("_", " ").capitalize(), "num" if k in ("qty",) else "" if k in ("name", "category", "code")
+             else "money") for k in (rows[0].keys() if rows else ["name"])]
+    return "Sales by product", cols, rows
+
+
+def tenders(conn, start, end) -> Report:
+    from .pos import PAYMENT_LABELS
+    rows = [{"method": PAYMENT_LABELS.get(r[0], r[0]), "sales": r[1], "amount": m.money(r[2])} for r in conn.execute(
+        """SELECT ip.method, COUNT(DISTINCT i.id), SUM(ip.amount) FROM invoice_payments ip
+           JOIN invoices i ON i.id = ip.invoice_id WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ?
+           GROUP BY ip.method ORDER BY 3 DESC""", (start, end))]
+    return "Payments by type", [("method", "Payment type", ""), ("sales", "Sales", "int"),
+                                ("amount", "Amount", "money")], rows
+
+
+def profit_and_loss(conn, start, end) -> Report:
+    """Sales, cost of goods (from the batches each line was taken from),
+    gross profit, expenses and net result for the period."""
+    sales = conn.execute("SELECT COALESCE(SUM(net_total),0) FROM invoices WHERE voided=0 AND datetime >= ? "
+                         "AND datetime < ?", (start, end)).fetchone()[0]
+    cogs = conn.execute(
+        """SELECT COALESCE(SUM(ii.qty * COALESCE(b.cost_price, p.cost_price)),0) FROM invoice_items ii
+           JOIN invoices i ON i.id = ii.invoice_id JOIN products p ON p.id = ii.product_id
+           LEFT JOIN stock_batches b ON b.id = ii.batch_id WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ?""",
+        (start, end)).fetchone()[0]
+    refunds = conn.execute("SELECT COALESCE(SUM(amount),0) FROM credit_notes WHERE issued_at >= ? AND issued_at < ?",
+                           (start, end)).fetchone()[0]
+    expenses = 0.0
+    by_cat = []
+    if _has(conn, "expenses"):
+        by_cat = conn.execute(
+            """SELECT COALESCE(c.name, 'Other'), SUM(e.amount) FROM expenses e
+               LEFT JOIN expense_categories c ON c.id = e.category_id
+               WHERE e.voided=0 AND e.expense_date >= ? AND e.expense_date < ? GROUP BY 1 ORDER BY 2 DESC""",
+            (start[:10], end[:10])).fetchall()
+        expenses = sum(r[1] or 0 for r in by_cat)
+    waste = 0.0
+    if _has(conn, "stock_movements"):
+        waste = -(conn.execute(
+            """SELECT COALESCE(SUM(qty_change * COALESCE(b.cost_price,0)),0) FROM stock_movements sm
+               LEFT JOIN stock_batches b ON b.id = sm.batch_id WHERE sm.reason='waste'
+               AND sm.at >= ? AND sm.at < ?""", (start, end)).fetchone()[0] or 0)
+    net_sales = m.money(sales - refunds)
+    gross = m.money(net_sales - cogs)
+    rows = [{"line": "Sales", "amount": m.money(sales)}, {"line": "Less refunds", "amount": -m.money(refunds)},
+            {"line": "Net sales", "amount": net_sales}, {"line": "Cost of goods sold", "amount": -m.money(cogs)},
+            {"line": "GROSS PROFIT", "amount": gross},
+            {"line": "Gross margin %", "amount": round(100 * gross / net_sales, 1) if net_sales else 0.0}]
+    rows += [{"line": f"Expense: {r[0]}", "amount": -m.money(r[1] or 0)} for r in by_cat]
+    if waste:
+        rows.append({"line": "Stock written off (at cost)", "amount": -m.money(waste)})
+    rows.append({"line": "NET RESULT", "amount": m.money(gross - expenses - waste)})
+    return "Profit and loss", [("line", "", ""), ("amount", "LKR", "money")], rows
+
+
+def loyalty_report(conn, start, end) -> Report:
+    from . import loyalty
+    rows = []
+    for c in conn.execute("SELECT id, name, phone, tier FROM customers WHERE name <> 'Walk-in' ORDER BY name"):
+        earned = conn.execute(
+            "SELECT COALESCE(SUM(points),0) FROM loyalty_ledger WHERE customer_id=? AND entry_type IN ('earn','bonus') "
+            "AND created_at >= ? AND created_at < ?", (c["id"], start, end)).fetchone()[0]
+        spent = -conn.execute(
+            "SELECT COALESCE(SUM(points),0) FROM loyalty_ledger WHERE customer_id=? AND entry_type='redeem' "
+            "AND created_at >= ? AND created_at < ?", (c["id"], start, end)).fetchone()[0]
+        bal = loyalty.balance(conn, c["id"])
+        if earned or spent or bal:
+            rows.append({"name": c["name"], "phone": c["phone"], "tier": (c["tier"] or "").capitalize(),
+                         "earned": earned, "redeemed": spent, "balance": bal})
+    return "Loyalty points", [("name", "Customer", ""), ("phone", "Phone", ""), ("tier", "Tier", ""),
+                              ("earned", "Earned", "int"), ("redeemed", "Redeemed", "int"),
+                              ("balance", "Balance", "int")], rows
+
+
+def voucher_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT v.code, COALESCE(c.name,'-') AS customer, v.original_amount, v.balance,
+                  substr(v.created_at,1,10) AS issued, substr(COALESCE(v.expires_at,''),1,10) AS expires,
+                  CASE WHEN v.voided_at IS NOT NULL THEN 'cancelled' WHEN v.active=0 THEN 'used up' ELSE 'live' END AS status
+           FROM vouchers v LEFT JOIN customers c ON c.id = v.customer_id ORDER BY v.id DESC""")]
+    return "Vouchers", [("code", "Code", ""), ("customer", "Customer", ""), ("original_amount", "Issued", "money"),
+                        ("balance", "Balance", "money"), ("issued", "Date", ""), ("expires", "Expires", ""),
+                        ("status", "Status", "")], rows
+
+
+def promotion_report(conn, start, end) -> Report:
+    from . import promotions_engine
+    rows = promotions_engine.performance(conn, start, end)
+    return "Promotion results", [("name", "Promotion", ""), ("kind_label", "Type", ""), ("sales", "Sales", "int"),
+                                 ("discount", "Discount given", "money"), ("revenue", "Revenue", "money")], rows
+
+
+def turnover_report(conn, start, end) -> Report:
+    from . import catalog_ext
+    days = max(1, (date.fromisoformat(end[:10]) - date.fromisoformat(start[:10])).days)
+    rows = catalog_ext.inventory_turnover(conn, days)
+    return "Inventory turnover", [("name", "Item", ""), ("category", "Category", ""), ("stock", "Stock", "num"),
+                                  ("stock_value", "Value", "money"), ("sold", "Sold", "num"), ("turns", "Turns", "num"),
+                                  ("days_cover", "Days of cover", "num")], rows
+
+
+def ageing_report(conn, start, end) -> Report:
+    from . import catalog_ext
+    rows = catalog_ext.stock_ageing(conn)["rows"]
+    return "Stock ageing", [("name", "Item", ""), ("category", "Category", ""), ("age_days", "Days in shop", "int"),
+                            ("qty", "Qty", "num"), ("value", "Value", "money"), ("expiry", "Expiry", "")], rows
+
+
+def reorder_report(conn, start, end) -> Report:
+    from . import catalog_ext
+    return "Reorder list", [("code", "Code", ""), ("name", "Item", ""), ("stock", "Stock", "num"),
+                            ("reorder_level", "Reorder at", "num"), ("suggested_qty", "Order", "num"),
+                            ("est_cost", "Est. cost", "money")], catalog_ext.reorder_suggestions(conn)
+
+
+def shift_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
+                  s.name AS cashier, sh.expected_cash, sh.counted_cash, sh.variance
+           FROM cashier_shifts sh LEFT JOIN staff s ON s.id = sh.staff_id
+           WHERE sh.started_at >= ? AND sh.started_at < ? ORDER BY sh.id DESC""", (start, end))]
+    return "Cashier shifts", [("started", "Started", ""), ("ended", "Ended", ""), ("cashier", "Cashier", ""),
+                              ("expected_cash", "Expected", "money"), ("counted_cash", "Counted", "money"),
+                              ("variance", "Over / short", "money")], rows
+
+
+def cash_movement_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT substr(m.created_at,1,16) AS at, m.kind, m.amount, m.reason, s.name AS staff
+           FROM cash_movements m LEFT JOIN staff s ON s.id = m.staff_id
+           WHERE m.created_at >= ? AND m.created_at < ? ORDER BY m.id""", (start, end))]
+    return "Cash in / out", [("at", "When", ""), ("kind", "In/Out", ""), ("amount", "Amount", "money"),
+                             ("reason", "Reason", ""), ("staff", "By", "")], rows
+
+
+def discount_report(conn, start, end) -> Report:
+    """Bill discounts and price overrides - who gave what and why."""
+    rows = [dict(r) for r in conn.execute(
+        """SELECT substr(i.datetime,1,16) AS at, i.invoice_no, s.name AS staff, 'Bill discount' AS kind,
+                  i.bill_discount AS amount, COALESCE(i.discount_reason,'') AS reason
+           FROM invoices i LEFT JOIN staff s ON s.id = i.staff_id
+           WHERE i.bill_discount > 0 AND i.datetime >= ? AND i.datetime < ?
+           UNION ALL
+           SELECT substr(i.datetime,1,16), i.invoice_no, s.name, 'Price change: ' || p.name_en,
+                  ROUND((ii.list_price - ii.unit_price) * ii.qty, 2), COALESCE(ii.override_reason,'')
+           FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id JOIN products p ON p.id = ii.product_id
+           LEFT JOIN staff s ON s.id = i.staff_id
+           WHERE ii.list_price IS NOT NULL AND i.datetime >= ? AND i.datetime < ? ORDER BY 1""",
+        (start, end, start, end))]
+    return "Discounts and price changes", [("at", "When", ""), ("invoice_no", "Invoice", ""), ("staff", "By", ""),
+                                           ("kind", "What", ""), ("amount", "LKR", "money"),
+                                           ("reason", "Reason", "")], rows
+
+
+def price_change_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT substr(h.changed_at,1,16) AS at, p.code, p.name_en AS name, h.field, h.old_value, h.new_value,
+                  COALESCE(h.reason,'') AS reason FROM price_history h JOIN products p ON p.id = h.product_id
+           WHERE h.changed_at >= ? AND h.changed_at < ? ORDER BY h.id DESC""", (start, end))]
+    return "Price changes", [("at", "When", ""), ("code", "Code", ""), ("name", "Item", ""), ("field", "Price", ""),
+                             ("old_value", "Old", "money"), ("new_value", "New", "money"), ("reason", "Reason", "")], rows
+
+
+def purchase_order_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT po.po_no, s.name AS supplier, substr(po.created_at,1,10) AS date, po.status,
+                  (SELECT COALESCE(SUM(qty_ordered*unit_cost),0) FROM purchase_order_items WHERE po_id=po.id) AS ordered,
+                  (SELECT COALESCE(SUM(qty_received*unit_cost),0) FROM purchase_order_items WHERE po_id=po.id) AS received
+           FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+           WHERE po.created_at >= ? AND po.created_at < ? ORDER BY po.id DESC""", (start, end))]
+    return "Purchase orders", [("po_no", "PO", ""), ("supplier", "Supplier", ""), ("date", "Date", ""),
+                               ("status", "Status", ""), ("ordered", "Ordered", "money"),
+                               ("received", "Received", "money")], rows
+
+
+def audit_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT substr(at,1,16) AS at, actor_name, actor_role, action, COALESCE(details,'') AS details
+           FROM audit_log WHERE at >= ? AND at < ? ORDER BY id DESC""", (start, end))]
+    return "Activity log", [("at", "When", ""), ("actor_name", "Who", ""), ("actor_role", "Role", ""),
+                            ("action", "Action", ""), ("details", "Details", "")], rows
+
+
+def forecast_report(conn, start, end) -> Report:
+    """The research forecasts already worked out by the dashboard's
+    analytics refresh (published SARIMA/ARIMA method, unchanged)."""
+    rows = []
+    if _has(conn, "analytics_cache"):
+        import json
+        row = conn.execute("SELECT payload_json FROM analytics_cache WHERE kind='purchase_list'").fetchone()
+        if row:
+            try:
+                for r in json.loads(row[0]) or []:
+                    if isinstance(r, dict):
+                        rows.append({k: r.get(k) for k in ("name", "on_hand", "forecast_7d", "suggested_order")
+                                     if k in r} or r)
+            except (ValueError, TypeError):
+                rows = []
+    cols = [(k, k.replace("_", " ").capitalize(), "num" if k != "name" else "") for k in (rows[0].keys() if rows else ["name"])]
+    return "Demand forecast (research model)", cols, rows
+
+
+# key: (label, function, permission)
+CATALOG = {
+    "sales_by_day": ("Sales by day", sales_by_day, "reports.view"),
+    "sales_by_product": ("Sales by product", sales_by_product, "reports.view"),
+    "tenders": ("Payments by type", tenders, "reports.view"),
+    "pnl": ("Profit and loss", profit_and_loss, "dashboard.finance"),
+    "discounts": ("Discounts and price changes", discount_report, "reports.view"),
+    "shifts": ("Cashier shifts", shift_report, "reports.view"),
+    "cash_moves": ("Cash in / out", cash_movement_report, "reports.view"),
+    "loyalty": ("Loyalty points", loyalty_report, "reports.view"),
+    "vouchers": ("Vouchers", voucher_report, "reports.view"),
+    "promotions": ("Promotion results", promotion_report, "reports.view"),
+    "turnover": ("Inventory turnover", turnover_report, "reports.view"),
+    "ageing": ("Stock ageing", ageing_report, "reports.view"),
+    "reorder": ("Reorder list", reorder_report, "reports.view"),
+    "price_changes": ("Price changes", price_change_report, "reports.view"),
+    "purchase_orders": ("Purchase orders", purchase_order_report, "reports.view"),
+    "forecast": ("Demand forecast", forecast_report, "reports.view"),
+    "audit": ("Activity log", audit_report, "audit.view"),
+}
+
+
+def run(conn, key: str, start: str, end: str) -> Report:
+    if key not in CATALOG:
+        raise ValueError("Unknown report.")
+    return CATALOG[key][1](conn, start, end)
+
+
+def default_range(days: int = 30) -> tuple[str, str]:
+    today = date.today()
+    return (today - timedelta(days=days - 1)).isoformat(), (today + timedelta(days=1)).isoformat()
+
+
+def stamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")

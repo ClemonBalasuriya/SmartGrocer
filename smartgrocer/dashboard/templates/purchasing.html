@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% from "_macros.html" import money, table %}{% block body %}
+<h1>Purchasing</h1><p class="sub">Open purchase orders, what to reorder, and stock corrections waiting for approval.</p>
+<div class="cards">
+<div class="card"><div class="k">Open orders</div><div class="v">{{ P.open_pos|length }}</div><div class="n">draft, approved or part-received</div></div>
+<div class="card"><div class="k">Items to reorder</div><div class="v warn">{{ P.reorder|length }}</div></div>
+<div class="card"><div class="k">Reorder cost</div><div class="v">{{ money(P.reorder|sum(attribute='est_cost')) }}</div><div class="n">at current cost prices</div></div>
+<div class="card"><div class="k">Approvals waiting</div><div class="v {{ 'bad' if P.requests else '' }}">{{ P.requests|length }}</div><div class="n">stock adjustments</div></div>
+</div>
+<section><h2>Open purchase orders</h2>{{ table(P.open_pos, [('po_no','PO',''),('supplier_name','Supplier',''),('created_at','Created',''),('status','Status',''),('total','Total','money')], 'No open orders.') }}</section>
+<section><h2>Reorder list</h2>{{ table(P.reorder, [('code','Code',''),('name','Item',''),('stock','Stock','num'),('reorder_level','Reorder at','num'),('suggested_qty','Order','num'),('est_cost','Est. cost','money')], 'Nothing needs reordering.') }}
+<p><a class="btn" href="/reports/reorder.xlsx">Reorder list (Excel)</a></p></section>
+<section><h2>Stock adjustments waiting</h2>{{ table(P.requests, [('requested_at','Asked',''),('name_en','Item',''),('qty_change','Change','num'),('value','Value','money'),('reason','Reason',''),('requested_by_name','By','')], 'Nothing waiting.') }}
+<p class="note">Approve or reject on the till: Inventory → Adjustment Requests.</p></section>
+{% endblock %}

@@ -142,7 +142,7 @@ def test_admin_cannot_open_owner_pages(shop):
     assert b.get("/stock")[0] == 200
     status, html, _ = b.get("/finance")
     assert status == 403
-    assert "Finance" not in re.search(r"<header>.*?</header>", b.get("/")[1], re.S).group(0)
+    assert "Finance" not in re.search(r"<nav>.*?</nav>", b.get("/")[1], re.S).group(0)  # sidebar menu (3.0)
 
 
 def test_csv_export(shop):
@@ -193,3 +193,47 @@ def test_analytics_refresh_computes_every_kind_without_errors(shop):
         cached = analytics.read(shop["conn"], k)
         assert cached["computed_at"] and cached["error"] is None, k
     assert analytics.read(shop["conn"], "bundles")["payload"]
+
+
+# ------------------------------- 3.0 pages ------------------------------------
+
+def test_new_pages_open_for_the_owner(shop):
+    b = Browser(shop["base"])
+    b.login(3, "8642")
+    for page, words in (("/loyalty", "Points owed"), ("/promotions", "Promotions"),
+                        ("/purchasing", "Reorder list"), ("/reports", "Profit and loss")):
+        status, html, _ = b.get(page)
+        assert status == 200 and words in html, page
+    assert 'class="bell"' in b.get("/")[1]
+
+
+def test_report_downloads_in_three_formats(shop):
+    b = Browser(shop["base"])
+    b.login(3, "8642")
+    status, body, headers = b.get("/reports/pnl.csv?range=month")
+    assert status == 200 and "GROSS PROFIT" in body
+    for fmt, magic in (("xlsx", "PK"), ("pdf", "%PDF")):
+        status, body, headers = b.get(f"/reports/sales_by_day.{fmt}?range=7d")
+        assert status == 200 and body.startswith(magic), fmt
+    assert b.get("/reports/nope.csv")[0] == 404
+
+
+def test_admin_cannot_download_finance_reports(shop):
+    b = Browser(shop["base"])
+    b.login(_id(shop["conn"], "Ruwan"), "5317")
+    assert b.get("/reports/pnl.xlsx")[0] == 403
+    assert b.get("/reports/sales_by_day.csv")[0] == 200
+
+
+def test_a_manager_can_log_in_and_sees_only_their_pages(shop):
+    staff.add_staff(shop["conn"], "Malini", "manager", "7391")
+    b = Browser(shop["base"])
+    b.login(_id(shop["conn"], "Malini"), "7391")
+    assert b.get("/purchasing")[0] == 200
+    assert b.get("/promotions")[0] == 200
+    assert b.get("/finance")[0] == 403
+
+
+def test_cashier_cannot_log_in_to_the_dashboard(shop):
+    status, html, _ = Browser(shop["base"]).get("/login")
+    assert "Kasun" not in html
