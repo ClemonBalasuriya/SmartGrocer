@@ -23,6 +23,7 @@ from datetime import datetime
 
 from . import customers as customers_module
 from . import ledger
+from . import loyalty as loyalty_module
 from . import money as m
 from . import netclient
 from . import tax as tax_module
@@ -563,6 +564,7 @@ def create_invoice(
     invoice_no_hint: str | None = None,
     enforce_credit_limit: bool = True,
     terminal: str | None = None,
+    loyalty_points_redeem: int = 0,
 ) -> InvoiceResult:
     """Post a sale. Raises InsufficientStockError unless allow_backorder=True
     (backorder still sells, just without a batch reference / expiry deduction -
@@ -660,6 +662,18 @@ def create_invoice(
         conn, item_rows, {p["id"]: p for p, _, _ in plan}, sold_at)
     tax_total = m.total(t for _, t in line_tax)
     net_total = m.money(net_total + tax_added)
+
+    loyalty_redeemed = 0.0
+    if loyalty_points_redeem:
+        if customer_id is None:
+            raise ValueError("customer_id is required to redeem loyalty points.")
+        loyalty_redeemed = loyalty_module.redeem_value(conn, customer_id, loyalty_points_redeem)
+        if loyalty_redeemed <= 0:
+            raise ValueError("The loyalty points cannot be redeemed with the current settings.")
+        if loyalty_redeemed > net_total:
+            loyalty_redeemed = net_total
+        net_total = m.money(net_total - loyalty_redeemed)
+
     customer_tin = None
     if customer_id is not None and tax_total:
         row = conn.execute("SELECT tin FROM customers WHERE id=?", (customer_id,)).fetchone()
@@ -741,6 +755,23 @@ def create_invoice(
                 conn.execute(
                     "UPDATE customers SET credit_balance = ROUND(credit_balance + ?, 2) WHERE id=?",
                     (credit_amount, customer_id),
+                )
+            if loyalty_points_redeem:
+                loyalty_module.redeem_points(
+                    conn,
+                    customer_id=customer_id,
+                    invoice_id=invoice_id,
+                    txn_uuid=txn_uuid,
+                    points=loyalty_points_redeem,
+                )
+            earned = loyalty_module.points_for_purchase(conn, customer_id, net_total)
+            if customer_id is not None and earned:
+                loyalty_module.earn_points(
+                    conn,
+                    customer_id=customer_id,
+                    invoice_id=invoice_id,
+                    txn_uuid=txn_uuid,
+                    points=earned,
                 )
             conn.commit()
     except BaseException:
@@ -918,6 +949,7 @@ def return_items(
         if not refunds:
             raise ValueError("Nothing to return - choose at least one item and a quantity above zero.")
         conn.execute("UPDATE credit_notes SET amount=? WHERE id=?", (total_refund, credit_note_id))
+        loyalty_module.reverse_by_invoice(conn, invoice_id, reason="Invoice return/refund")
         # If the original sale had a credit portion, reduce the customer's
         # outstanding balance by the refunded amount rather than handing back cash.
         if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):

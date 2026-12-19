@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from smartgrocer import customers, db, money, netclient, netserver, offline_sync, pos
+from smartgrocer import customers, db, loyalty, money, netclient, netserver, offline_sync, pos
 
 
 # --------------------------------------------------------------------------- #
@@ -51,6 +51,103 @@ def test_money_split_always_adds_back_to_the_amount():
         parts = money.split(amount, weights)
         assert len(parts) == len(weights)
         assert money.total(parts) == money.money(amount)
+
+
+# --------------------------------------------------------------------------- #
+# Loyalty points and voucher ledger
+# --------------------------------------------------------------------------- #
+
+
+def test_loyalty_earn_redeem_and_return_reversal():
+    conn, _ = _empty_db()
+    loyalty.update_settings(
+        conn,
+        enabled=True,
+        points_per_lkr=1,
+        min_purchase=0,
+        points_per_redemption=100,
+        redemption_value_lkr=10,
+        max_redeem_lkr=10,
+        points_expiry_days=0,
+    )
+    customer_id = customers.add_customer(conn, "Loyal Buyer", "0771234000", "Colombo", 1000)
+    pid = _product(conn, "LOYAL1", "Loyal Rice", 250, 10)
+
+    first = pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)], customer_id=customer_id)
+    assert loyalty.balance(conn, customer_id) == 250
+
+    second = pos.create_invoice(
+        conn,
+        1,
+        [pos.CartLine(product_id=pid, qty=1)],
+        customer_id=customer_id,
+        loyalty_points_redeem=100,
+    )
+    assert second.net_total == 240.0
+    assert loyalty.balance(conn, customer_id) == 390
+
+    pos.return_items(conn, second.invoice_id, [(pid, second.lines[0][1], 1)], reason="Test return")
+    assert loyalty.balance(conn, customer_id) == 250
+
+
+def test_voucher_issue_use_and_void():
+    conn, _ = _empty_db()
+    customer_id = customers.add_customer(conn, "Voucher Buyer", "0771234002", "Colombo", 1000)
+    voucher = loyalty.issue_voucher(
+        conn,
+        customer_id=customer_id,
+        amount=500,
+        reason="Owner credit",
+    )
+    assert voucher["balance"] == 500
+
+    used = loyalty.use_voucher(
+        conn,
+        code=voucher["code"],
+        invoice_id=None,
+        txn_uuid="voucher-use-1",
+        amount=125,
+    )
+    assert used == 125
+    remaining = conn.execute("SELECT balance, active FROM vouchers WHERE id=?", (voucher["id"] ,)).fetchone()
+    assert remaining["balance"] == 375
+
+    with pytest.raises(ValueError):
+        loyalty.use_voucher(
+            conn,
+            code=voucher["code"],
+            invoice_id=None,
+            txn_uuid="voucher-use-2",
+            amount=500,
+        )
+
+    loyalty.void_voucher(conn, voucher["id"], "Issued incorrectly")
+    voided = conn.execute("SELECT active, void_reason FROM vouchers WHERE id=?", (voucher["id"],)).fetchone()
+    assert voided["active"] == 0
+    assert voided["void_reason"] == "Issued incorrectly"
+
+
+def test_loyalty_replay_is_not_earned_twice():
+    conn, _ = _empty_db()
+    loyalty.update_settings(
+        conn,
+        enabled=True,
+        points_per_lkr=1,
+        min_purchase=0,
+        points_per_redemption=100,
+        redemption_value_lkr=10,
+        max_redeem_lkr=10,
+        points_expiry_days=0,
+    )
+    customer_id = customers.add_customer(conn, "Replay Buyer", "0771234001", "Colombo", 1000)
+    pid = _product(conn, "LOYAL2", "Replay Rice", 100, 10)
+
+    first = pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)], customer_id=customer_id,
+                               txn_uuid="loyalty-replay")
+    again = pos.create_invoice(conn, 1, [pos.CartLine(product_id=pid, qty=1)], customer_id=customer_id,
+                               txn_uuid="loyalty-replay")
+    assert again.invoice_id == first.invoice_id
+    assert loyalty.balance(conn, customer_id) == 100
 
 
 # --------------------------------------------------------------------------- #

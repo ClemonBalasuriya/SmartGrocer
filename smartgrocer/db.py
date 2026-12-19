@@ -325,8 +325,60 @@ CREATE TABLE IF NOT EXISTS returns (
 -- shop data everyone shares, not one till's own connection settings.
 CREATE TABLE IF NOT EXISTS shop_settings (
     id                    INTEGER PRIMARY KEY CHECK (id = 1),
-    default_credit_limit  REAL NOT NULL DEFAULT 0
+    default_credit_limit  REAL NOT NULL DEFAULT 0,
+    loyalty_enabled       INTEGER NOT NULL DEFAULT 0,
+    loyalty_points_per_lkr REAL NOT NULL DEFAULT 0,
+    loyalty_min_purchase  REAL NOT NULL DEFAULT 0,
+    loyalty_points_per_redemption REAL NOT NULL DEFAULT 0,
+    loyalty_redemption_value_lkr REAL NOT NULL DEFAULT 0,
+    loyalty_max_redeem_lkr REAL NOT NULL DEFAULT 0,
+    loyalty_points_expiry_days INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS loyalty_ledger (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id     INTEGER NOT NULL REFERENCES customers(id),
+    invoice_id      INTEGER REFERENCES invoices(id),
+    txn_uuid        TEXT,
+    entry_type      TEXT NOT NULL,
+    points          INTEGER NOT NULL,
+    expires_at      TEXT,
+    reason          TEXT,
+    created_at      TEXT NOT NULL,
+    reversed_by_id  INTEGER REFERENCES loyalty_ledger(id)
+);
+CREATE INDEX IF NOT EXISTS idx_loyalty_ledger_customer ON loyalty_ledger(customer_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_loyalty_ledger_invoice ON loyalty_ledger(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_loyalty_ledger_uuid ON loyalty_ledger(txn_uuid);
+
+CREATE TABLE IF NOT EXISTS vouchers (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id     INTEGER REFERENCES customers(id),
+    code            TEXT UNIQUE NOT NULL,
+    original_amount REAL NOT NULL,
+    balance         REAL NOT NULL,
+    issued_reason   TEXT,
+    invoice_id      INTEGER REFERENCES invoices(id),
+    expires_at      TEXT,
+    active          INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    voided_at       TEXT,
+    void_reason     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_vouchers_customer ON vouchers(customer_id, active);
+CREATE INDEX IF NOT EXISTS idx_vouchers_code ON vouchers(code);
+
+CREATE TABLE IF NOT EXISTS voucher_transactions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id      INTEGER NOT NULL REFERENCES vouchers(id),
+    invoice_id      INTEGER REFERENCES invoices(id),
+    txn_uuid        TEXT,
+    amount          REAL NOT NULL,
+    entry_type      TEXT NOT NULL,
+    reason          TEXT,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_voucher_transactions_voucher ON voucher_transactions(voucher_id, created_at);
 
 -- Payments made to a supplier - either a general settlement against that
 -- supplier's running payable_balance (batch_id NULL, mirrors
@@ -524,6 +576,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
     tax.ensure_schema(conn)
     from .ramis import queue as ramis_queue
     ramis_queue.ensure_schema(conn)
+    settings_cols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_settings)")}
+    settings_columns = {
+        "loyalty_enabled": "INTEGER NOT NULL DEFAULT 0",
+        "loyalty_points_per_lkr": "REAL NOT NULL DEFAULT 0",
+        "loyalty_min_purchase": "REAL NOT NULL DEFAULT 0",
+        "loyalty_points_per_redemption": "REAL NOT NULL DEFAULT 0",
+        "loyalty_redemption_value_lkr": "REAL NOT NULL DEFAULT 0",
+        "loyalty_max_redeem_lkr": "REAL NOT NULL DEFAULT 0",
+        "loyalty_points_expiry_days": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for column, declaration in settings_columns.items():
+        if column not in settings_cols:
+            conn.execute(f"ALTER TABLE shop_settings ADD COLUMN {column} {declaration}")
+
     product_cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "price_verified" not in product_cols:
         # Existing rows (hand-entered by an Admin, or from a prior version

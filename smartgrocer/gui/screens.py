@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
-from .. import association, forecasting, offers as offers_module, pos, promotions, reports
+from .. import association, forecasting, loyalty as loyalty_module, offers as offers_module, pos, promotions, reports
 from .. import cash_drawer as cash_drawer_module
 from .. import customers as customers_module
 from .. import receipts as receipts_module
@@ -1659,6 +1659,14 @@ class POSScreen(BaseScreen):
         self.customer_var = tk.StringVar(value="Walk-in")
         self.customer_var.trace_add("write", lambda *a: self._on_customer_changed())
 
+        ctk.CTkLabel(sale_body, text="Redeem points:", text_color=theme.TEXT_MUTED,
+                     font=ctk.CTkFont(family="Segoe UI", size=10)).grid(row=4, column=0,
+                                                                          sticky="w", pady=(8, 0))
+        self.loyalty_points_var = tk.StringVar(value="0")
+        ctk.CTkEntry(sale_body, textvariable=self.loyalty_points_var, width=120, height=32,
+                     placeholder_text="0", font=ctk.CTkFont(family="Segoe UI", size=11)
+                     ).grid(row=5, column=0, sticky="ew")
+
         sale_body.grid_columnconfigure(0, weight=1)
         sale_body.grid_columnconfigure(1, weight=1)
 
@@ -2095,7 +2103,9 @@ class POSScreen(BaseScreen):
             return
         row = self._selected_customer_row()
         phone = row["phone"] if row is not None else ""
-        text = f"→ {name} ({phone})" if phone else f"→ {name}"
+        points = loyalty_module.balance(self.conn, row["id"] ) if row is not None else 0
+        identity = f"→ {name} ({phone})" if phone else f"→ {name}"
+        text = f"{identity}  |  {points:,} pts"
         self.customer_found_label.configure(text=text, text_color=theme.SUCCESS_GREEN)
 
     def _reprice_cart(self):
@@ -2849,10 +2859,19 @@ class POSScreen(BaseScreen):
             cash_paid = 0.0
 
         try:
+            try:
+                redeem_points = int(self.loyalty_points_var.get().strip() or "0")
+            except ValueError:
+                messagebox.showerror("Invalid loyalty points", "Loyalty points must be a whole number.")
+                return
+            if redeem_points < 0:
+                messagebox.showerror("Invalid loyalty points", "Loyalty points cannot be negative.")
+                return
             result = pos.create_invoice(
                 self.conn, staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
                 payment_type=payment_type, customer_name=customer_row["name"] if customer_row else "Walk-in",
                 customer_id=customer_row["id"] if customer_row else None, cash_paid=cash_paid, payments=payments,
+                loyalty_points_redeem=redeem_points,
             )
         except pos.InsufficientStockError as e:
             messagebox.showerror("Insufficient stock", str(e))
@@ -2863,6 +2882,8 @@ class POSScreen(BaseScreen):
         except ValueError as e:
             messagebox.showerror("Cannot complete sale", str(e))
             return
+
+        self.loyalty_points_var.set("0")
 
         # ── POST-SALE: save receipt then show cash-tendered / confirmation ──
         try:
@@ -5015,6 +5036,15 @@ class CustomersScreen(BaseScreen):
         self.default_limit_btn = styled_button(
             top, "Default Credit Limit", self.open_default_credit_limit_dialog, kind="secondary")
         self.default_limit_btn.pack(side="left", padx=8)
+        self.loyalty_settings_btn = styled_button(
+            top, "Loyalty Settings", self.open_loyalty_settings_dialog, kind="secondary")
+        self.loyalty_settings_btn.pack(side="left", padx=8)
+        self.issue_voucher_btn = styled_button(
+            top, "Issue Voucher", self.open_issue_voucher_dialog, kind="secondary")
+        self.issue_voucher_btn.pack(side="left", padx=8)
+        self.void_voucher_btn = styled_button(
+            top, "Void Voucher", self.open_void_voucher_dialog, kind="secondary")
+        self.void_voucher_btn.pack(side="left", padx=8)
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
@@ -5052,6 +5082,9 @@ class CustomersScreen(BaseScreen):
         )
         self.edit_limit_btn.configure(state="normal" if is_admin else "disabled")
         self.default_limit_btn.configure(state="normal" if is_admin else "disabled")
+        self.loyalty_settings_btn.configure(state="normal" if is_admin else "disabled")
+        self.issue_voucher_btn.configure(state="normal" if is_admin else "disabled")
+        self.void_voucher_btn.configure(state="normal" if is_admin else "disabled")
         tree_clear(self.tree)
         for c in customers_module.list_customers(self.conn):
             available = round(c["credit_limit"] - c["credit_balance"], 2)
@@ -5066,6 +5099,131 @@ class CustomersScreen(BaseScreen):
     def _selected_customer_id(self):
         sel = self.tree.selection()
         return int(sel[0]) if sel else None
+
+    def open_loyalty_settings_dialog(self):
+        if not self._is_admin():
+            messagebox.showwarning("Permission required", "Loyalty settings require Admin or Owner access.")
+            return
+        cfg = loyalty_module.settings(self.conn)
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Loyalty Settings")
+        fit_dialog(dialog, 440, 520)
+        dialog.grab_set()
+
+        body = ctk.CTkFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        enabled_var = tk.BooleanVar(value=bool(cfg["loyalty_enabled"]))
+        ctk.CTkCheckBox(body, text="Enable loyalty points", variable=enabled_var).pack(anchor="w", pady=(0, 10))
+
+        fields = {}
+        for key, label, value in (
+            ("points_per_lkr", "Points earned per LKR:", cfg["loyalty_points_per_lkr"]),
+            ("min_purchase", "Minimum purchase (LKR):", cfg["loyalty_min_purchase"]),
+            ("points_per_redemption", "Points required per redemption:", cfg["loyalty_points_per_redemption"]),
+            ("redemption_value", "LKR value per redemption:", cfg["loyalty_redemption_value_lkr"]),
+            ("max_redeem", "Maximum redemption per invoice (LKR):", cfg["loyalty_max_redeem_lkr"]),
+            ("expiry_days", "Points expiry days (0 = never):", cfg["loyalty_points_expiry_days"]),
+        ):
+            ctk.CTkLabel(body, text=label).pack(anchor="w", pady=(6, 2))
+            var = tk.StringVar(value=str(value))
+            ctk.CTkEntry(body, textvariable=var).pack(fill="x")
+            fields[key] = var
+
+        def save():
+            try:
+                loyalty_module.update_settings(
+                    self.conn,
+                    enabled=enabled_var.get(),
+                    points_per_lkr=float(fields["points_per_lkr"].get()),
+                    min_purchase=float(fields["min_purchase"].get()),
+                    points_per_redemption=float(fields["points_per_redemption"].get()),
+                    redemption_value_lkr=float(fields["redemption_value"].get()),
+                    max_redeem_lkr=float(fields["max_redeem"].get()),
+                    points_expiry_days=int(fields["expiry_days"].get()),
+                )
+            except (ValueError, TypeError) as e:
+                messagebox.showerror("Invalid loyalty settings", str(e), parent=dialog)
+                return
+            dialog.destroy()
+            messagebox.showinfo("Loyalty settings saved", "The loyalty rules have been updated.")
+
+        styled_button(body, "Save", save, kind="primary").pack(pady=(16, 0))
+
+    def open_issue_voucher_dialog(self):
+        if not self._is_admin():
+            messagebox.showwarning("Permission required", "Voucher actions require Admin or Owner access.")
+            return
+        customer_id = self._selected_customer_id()
+        if customer_id is None:
+            messagebox.showwarning("Select customer", "Select a customer before issuing a voucher.")
+            return
+        customer = customers_module.get_customer(self.conn, customer_id)
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Issue Voucher")
+        fit_dialog(dialog, 400, 300)
+        dialog.grab_set()
+        body = ctk.CTkFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        ctk.CTkLabel(body, text=f"Customer: {customer['name']}" if customer else "Customer").pack(anchor="w")
+
+        amount_var = tk.StringVar()
+        reason_var = tk.StringVar(value="Owner-approved voucher")
+        expiry_var = tk.StringVar()
+        ctk.CTkLabel(body, text="Amount (LKR):").pack(anchor="w", pady=(12, 2))
+        ctk.CTkEntry(body, textvariable=amount_var).pack(fill="x")
+        ctk.CTkLabel(body, text="Reason:").pack(anchor="w", pady=(8, 2))
+        ctk.CTkEntry(body, textvariable=reason_var).pack(fill="x")
+        ctk.CTkLabel(body, text="Expiry date (YYYY-MM-DD, optional):").pack(anchor="w", pady=(8, 2))
+        ctk.CTkEntry(body, textvariable=expiry_var).pack(fill="x")
+
+        def issue():
+            try:
+                expires_at = expiry_var.get().strip() or None
+                voucher = loyalty_module.issue_voucher(
+                    self.conn,
+                    customer_id=customer_id,
+                    amount=float(amount_var.get()),
+                    reason=reason_var.get().strip(),
+                    expires_at=(expires_at + "T23:59:59" if expires_at else None),
+                )
+            except (ValueError, TypeError) as e:
+                messagebox.showerror("Cannot issue voucher", str(e), parent=dialog)
+                return
+            dialog.destroy()
+            messagebox.showinfo("Voucher issued", f"Code: {voucher['code']}\nBalance: LKR {voucher['balance']:,.2f}")
+
+        styled_button(body, "Issue", issue, kind="primary").pack(pady=(16, 0))
+
+    def open_void_voucher_dialog(self):
+        if not self._is_admin():
+            messagebox.showwarning("Permission required", "Voucher actions require Admin or Owner access.")
+            return
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Void Voucher")
+        fit_dialog(dialog, 400, 220)
+        dialog.grab_set()
+        body = ctk.CTkFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        code_var = tk.StringVar()
+        reason_var = tk.StringVar()
+        ctk.CTkLabel(body, text="Voucher code:").pack(anchor="w")
+        ctk.CTkEntry(body, textvariable=code_var).pack(fill="x")
+        ctk.CTkLabel(body, text="Void reason:").pack(anchor="w", pady=(8, 2))
+        ctk.CTkEntry(body, textvariable=reason_var).pack(fill="x")
+
+        def void_now():
+            try:
+                voucher = self.conn.execute("SELECT id FROM vouchers WHERE code=?", (code_var.get().strip().upper(),)).fetchone()
+                if voucher is None:
+                    raise ValueError("Voucher not found.")
+                loyalty_module.void_voucher(self.conn, voucher["id"], reason_var.get())
+            except (ValueError, sqlite3.Error) as e:
+                messagebox.showerror("Cannot void voucher", str(e), parent=dialog)
+                return
+            dialog.destroy()
+            messagebox.showinfo("Voucher voided", "The voucher is now inactive.")
+
+        styled_button(body, "Void", void_now, kind="danger").pack(pady=(16, 0))
 
     def open_add_dialog(self):
         # A Cashier gets the shop's default credit limit with no way to

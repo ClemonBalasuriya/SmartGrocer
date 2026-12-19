@@ -32,9 +32,10 @@ from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
 
 from .. import cash_drawer, db as db_module, reports, staff as staff_module
+from ..api.main import create_app as create_api_app
 from . import analytics, charts, kpis
 
 TEMPLATES = Environment(loader=FileSystemLoader(str(Path(__file__).parent / "templates")),
@@ -438,6 +439,7 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
         Route("/insights", insights), Route("/insights/refresh", refresh_insights, methods=["POST"]),
         Route("/accounts", accounts), Route("/finance", finance), Route("/staff", staff_page),
         Route("/export/{name}.csv", export),
+        Mount("/", app=create_api_app(db_path)),
     ]
     middleware = [Middleware(SessionMiddleware, secret_key=secret_key or secrets.token_hex(32),
                              session_cookie="sg_dash", https_only=https, same_site="strict",
