@@ -242,8 +242,9 @@ def add_staff(
     """email/phone are optional and only used so notifications.py can message
     this person directly (e.g. "your PIN was changed") rather than only the
     shop Owner - leave either blank if this person doesn't need that."""
-    if role not in ("owner", "admin", "cashier"):
-        raise ValueError("role must be 'owner', 'admin', or 'cashier'")
+    valid_roles = ("owner", "admin", "manager", "supervisor", "stock_manager", "accountant", "cashier")
+    if role not in valid_roles:
+        raise ValueError("role must be one of: " + ", ".join(valid_roles))
     if role == "owner" and conn.execute("SELECT 1 FROM staff WHERE role='owner' LIMIT 1").fetchone():
         raise ValueError("An Owner account already exists - only one Owner is allowed")
     if not name or not name.strip():

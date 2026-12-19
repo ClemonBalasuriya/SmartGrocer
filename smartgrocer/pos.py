@@ -52,6 +52,18 @@ class CartLine:
     product_id: int
     qty: float
     discount: float = 0.0  # flat currency amount off this line
+    unit_price: float | None = None   # manual price override (3.0); None = the tier price
+    override_reason: str = ""
+
+
+PAYMENT_METHODS = ("cash", "card", "cheque", "credit", "bank", "qr", "points", "voucher")
+PAYMENT_LABELS = {"cash": "Cash", "card": "Card", "cheque": "Cheque", "credit": "Credit", "bank": "Bank transfer",
+                  "qr": "LankaQR", "points": "Loyalty points", "voucher": "Voucher"}
+
+
+class PriceRuleError(ValueError):
+    """A price is below the product's minimum price or below cost and the
+    shop blocks that without approval (sale.below_cost)."""
 
 
 @dataclass
@@ -549,6 +561,91 @@ def _invoice_result_from_row(conn, inv) -> InvoiceResult:
     )
 
 
+def _customer_prices(conn, customer_id, product_ids) -> dict:
+    """Customer-specific prices (3.0, Customers -> Special Prices)."""
+    if customer_id is None or not product_ids:
+        return {}
+    try:
+        marks = ",".join("?" * len(product_ids))
+        return {r[0]: r[1] for r in conn.execute(
+            f"SELECT product_id, price FROM customer_prices WHERE customer_id=? AND product_id IN ({marks})",
+            (customer_id, *product_ids))}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def _unit_cost(conn, product) -> float:
+    """Latest cost the shop paid (newest batch), else the product's cost price."""
+    row = conn.execute(
+        "SELECT cost_price FROM stock_batches WHERE product_id=? AND cost_price > 0 ORDER BY id DESC LIMIT 1",
+        (product["id"],)).fetchone()
+    if row and row[0]:
+        return float(row[0])
+    try:
+        return float(product["cost_price"] or 0)
+    except (IndexError, KeyError):
+        return 0.0
+
+
+def price_warnings(conn, item_rows_or_cart, price_tier: str = "cash") -> list[str]:
+    """Plain-language warnings for lines sold below cost or below the
+    product's minimum price. Accepts invoice item rows or CartLines."""
+    out = []
+    for r in item_rows_or_cart:
+        if isinstance(r, CartLine):
+            p = conn.execute("SELECT * FROM products WHERE id=?", (r.product_id,)).fetchone()
+            if p is None or not r.qty:
+                continue
+            price = m.money(r.unit_price if r.unit_price is not None else p[PRICE_FIELD[price_tier]])
+            each = m.money((m.mul(price, r.qty) - m.money(r.discount or 0)) / m.qty(r.qty))
+        else:
+            p = conn.execute("SELECT * FROM products WHERE id=?", (r[0],)).fetchone()
+            if p is None or not r[2]:
+                continue
+            each = m.money(r[5] / r[2])
+        cost = _unit_cost(conn, p)
+        min_price = float(p["min_price"]) if "min_price" in p.keys() and p["min_price"] else 0.0
+        if min_price and each + 0.001 < min_price:
+            out.append(f"{p['name_en']}: LKR {each:,.2f} is below the minimum price LKR {min_price:,.2f}")
+        elif cost and each + 0.001 < cost:
+            out.append(f"{p['name_en']}: LKR {each:,.2f} is below cost LKR {cost:,.2f}")
+    return out
+
+
+def _check_price_rules(conn, item_rows, products) -> None:
+    """Below the minimum price is always refused without approval. Below
+    cost is refused only when the shop switched on 'block below cost'."""
+    try:
+        row = conn.execute("SELECT block_below_cost FROM shop_settings WHERE id=1").fetchone()
+        block_cost = bool(row and row[0])
+    except sqlite3.OperationalError:
+        block_cost = False
+    problems = []
+    for w in price_warnings(conn, item_rows):
+        if "minimum price" in w or block_cost:
+            problems.append(w)
+    if problems:
+        raise PriceRuleError("Needs manager approval:\n" + "\n".join(problems))
+
+
+def quote_redemptions(conn, customer_id, points: int, voucher_code: str | None, amount_due: float) -> tuple[float, float]:
+    """(points value, voucher value) that checkout would take off
+    `amount_due` - for the till to show the amount still to pay before the
+    sale is posted. Read-only; raises ValueError with a plain message."""
+    points_value = 0.0
+    due = m.money(amount_due)
+    if points:
+        if customer_id is None:
+            raise ValueError("Choose the customer before redeeming loyalty points.")
+        points_value, _ = loyalty_module.redemption_quote(conn, customer_id, points, due)
+        due = m.money(due - points_value)
+    voucher_value = 0.0
+    if voucher_code:
+        v = loyalty_module.check_voucher(conn, voucher_code)
+        voucher_value = m.money(min(v["balance"], due))
+    return points_value, voucher_value
+
+
 def get_invoice_by_uuid(conn, txn_uuid: str):
     return conn.execute("SELECT * FROM invoices WHERE uuid=?", (txn_uuid,)).fetchone()
 
@@ -573,6 +670,10 @@ def create_invoice(
     loyalty_points_redeem: int = 0,
     voucher_code: str | None = None,
     voucher_amount: float | None = None,
+    bill_discount: float = 0.0,
+    discount_reason: str = "",
+    price_approved: bool = False,
+    apply_promotions: bool = False,
 ) -> InvoiceResult:
     """Post a sale. Raises InsufficientStockError unless allow_backorder=True
     (backorder still sells, just without a batch reference / expiry deduction -
@@ -616,6 +717,7 @@ def create_invoice(
 
     # ---- 1. Read and plan. Nothing is written in this step. ----
     plan = []  # (product row, [(batch_id or None, qty)], line discount)
+    overrides = []  # per cart line: (override price or None, reason)
     for line in cart:
         line_qty = m.qty(line.qty)
         if line_qty <= 0:
@@ -641,12 +743,43 @@ def create_invoice(
                 raise InsufficientStockError(p["name_en"], line_qty, m.qty(line_qty - left))
             parts.append((None, left))  # backorder remainder with no batch reference
         plan.append((p, parts, m.money(line.discount or 0)))
+        overrides.append((m.money(line.unit_price) if line.unit_price is not None else None,
+                          (line.override_reason or "").strip()))
 
     # ---- 2. Amounts, in decimal, rounded once per stored line. ----
     item_rows = []  # (product_id, batch_id, qty, unit_price, discount, line_total)
+    item_extra = []  # per item row: (list_price or None, override reason or None)
     gross_parts = []
-    for p, parts, line_discount in plan:
-        unit_price = m.money(p[price_field])
+    special = _customer_prices(conn, customer_id, [p["id"] for p, _, _ in plan])
+    priced = []  # per cart line: (list price, unit price charged, override reason)
+    for (p, _parts, _d), (override, why) in zip(plan, overrides):
+        list_price = m.money(special.get(p["id"], p[price_field]))
+        unit_price = list_price
+        if override is not None and abs(override - list_price) > 0.0001:
+            if override < 0:
+                raise ValueError(f"Price for '{p['name_en']}' can't be negative.")
+            if not why:
+                raise ValueError(f"Give a reason for changing the price of '{p['name_en']}'.")
+            unit_price = override
+        priced.append((list_price, unit_price, why))
+
+    # Promotion rules (3.0, promotions_engine.py) on top of the till's own
+    # line discounts. The engine only reads; usage is written with the sale.
+    promo_applied, promo_line_rule = [], {}
+    if apply_promotions:
+        from . import promotions_engine
+        promo_lines = [promotions_engine.Line(product_id=p["id"], qty=m.total(t for _, t in parts),
+                                              unit_price=unit_price, category=p["category"], discount=d)
+                       for (p, parts, d), (_lp, unit_price, _w) in zip(plan, priced)]
+        promo_applied = promotions_engine.evaluate(
+            conn, promo_lines, customer_id=customer_id, tier=loyalty_module.customer_tier(conn, customer_id),
+            at=datetime.fromisoformat(sold_at) if sold_at else None)
+        if promo_applied:
+            plan = [(p, parts, m.money(d + pl.extra)) for (p, parts, d), pl in zip(plan, promo_lines)]
+            promo_line_rule = {i: pl.rule_ids[0] for i, pl in enumerate(promo_lines) if pl.rule_ids}
+
+    item_promo = []  # per item row: promotion id or None
+    for idx, ((p, parts, line_discount), (list_price, unit_price, why)) in enumerate(zip(plan, priced)):
         gross = [m.mul(unit_price, take) for _, take in parts]
         if line_discount < 0:
             raise ValueError(f"Discount on '{p['name_en']}' can't be negative.")
@@ -655,7 +788,26 @@ def create_invoice(
         shares = m.split(line_discount, gross)  # spread over every part, backorder included
         for (batch_id, take), g, share in zip(parts, gross, shares):
             item_rows.append((p["id"], batch_id, take, unit_price, share, m.money(g - share)))
+            item_extra.append((list_price, why) if unit_price != list_price else (None, None))
+            item_promo.append(promo_line_rule.get(idx))
         gross_parts.extend(gross)
+
+    # Bill discount (3.0): kept on the invoice with its reason, and also
+    # spread over the lines so each line still shows what was really paid
+    # (returns refund that price).
+    bill_discount = m.money(bill_discount or 0)
+    if bill_discount < 0:
+        raise ValueError("The bill discount can't be negative.")
+    if bill_discount:
+        lines_total = m.total(r[5] for r in item_rows)
+        if bill_discount > lines_total + 0.001:
+            raise ValueError("The bill discount is more than the bill.")
+        shares = m.split(bill_discount, [r[5] for r in item_rows])
+        item_rows = [(pid, bid, q, up, m.money(d + sh), m.money(lt - sh))
+                     for (pid, bid, q, up, d, lt), sh in zip(item_rows, shares)]
+
+    if not price_approved:
+        _check_price_rules(conn, item_rows, {p["id"]: p for p, _, _ in plan})
 
     subtotal = m.total(gross_parts)
     net_total = m.total(r[5] for r in item_rows)  # the invoice IS the sum of its lines
@@ -697,8 +849,20 @@ def create_invoice(
         customer_tin = row["tin"] if row else None
 
     credit_amount = 0.0
+    references: dict[str, str] = {}
     if payments:
-        payments = [(method, m.money(amount)) for method, amount in payments]
+        cleaned = []
+        for entry in payments:
+            method, amount = entry[0], entry[1]
+            ref = (entry[2] if len(entry) > 2 else "") or ""
+            if method not in PAYMENT_METHODS or method in ("points", "voucher"):
+                raise ValueError(f"Unknown payment method: {method}")
+            if m.money(amount) < 0:
+                raise ValueError("A payment amount can't be negative.")
+            if ref.strip():
+                references[method] = ref.strip()
+            cleaned.append((method, m.money(amount)))
+        payments = cleaned
         total_paid = m.total(a for _, a in payments)
         credit_amount = m.total(a for meth, a in payments if meth == "credit")
         paid = m.money(total_paid - credit_amount)
@@ -744,14 +908,19 @@ def create_invoice(
     if voucher_value:
         recorded_payments.append((loyalty_module.VOUCHER_METHOD, voucher_value))
     paid = m.money(paid + redeemed_total)   # invoices.cash_paid = everything except credit
-    points_earned = loyalty_module.points_for_purchase(conn, customer_id, due)
+    points_earned = loyalty_module.points_for_purchase(conn, customer_id, due,
+                                                       loyalty_module.tier_multiplier(conn, customer_id))
 
     # ---- 3. Write everything in one transaction. ----
     command_payload = {
         "staff_id": staff_id,
-        "cart": [{"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0)} for c in cart],
+        "cart": [{"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0),
+                  "unit_price": c.unit_price, "override_reason": c.override_reason} for c in cart],
+        "bill_discount": bill_discount, "discount_reason": discount_reason, "price_approved": True,
+        "apply_promotions": apply_promotions,
         "price_tier": price_tier, "payment_type": payment_type, "customer_name": customer_name,
-        "customer_id": customer_id, "cash_paid": cash_paid, "payments": payments,
+        "customer_id": customer_id, "cash_paid": cash_paid,
+        "payments": [(meth, a, references.get(meth, "")) for meth, a in payments] if payments else None,
         "txn_uuid": txn_uuid, "sold_at": sold_at, "terminal": terminal,
         "loyalty_points_redeem": loyalty_points_redeem, "voucher_code": voucher_code,
         "voucher_amount": voucher_value or None,
@@ -779,13 +948,20 @@ def create_invoice(
             )
             conn.executemany(
                 """INSERT INTO invoice_items (invoice_id,product_id,batch_id,qty,unit_price,discount,line_total,
-                   tax_rate,tax_amount) VALUES (?,?,?,?,?,?,?,?,?)""",
-                [(invoice_id, *row, rate, tax) for row, (rate, tax) in zip(item_rows, line_tax)],
+                   tax_rate,tax_amount,list_price,override_reason,promotion_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [(invoice_id, *row, rate, tax, lp, why, promo)
+                 for row, (rate, tax), (lp, why), promo in zip(item_rows, line_tax, item_extra, item_promo)],
             )
+            if promo_applied:
+                from . import promotions_engine
+                promotions_engine.record_usage(conn, invoice_id, customer_id, promo_applied)
             conn.executemany(
-                "INSERT INTO invoice_payments (invoice_id, method, amount) VALUES (?,?,?)",
-                [(invoice_id, meth, a) for meth, a in recorded_payments if a > 0],
+                "INSERT INTO invoice_payments (invoice_id, method, amount, reference) VALUES (?,?,?,?)",
+                [(invoice_id, meth, a, references.get(meth)) for meth, a in recorded_payments if a > 0],
             )
+            if bill_discount:
+                conn.execute("UPDATE invoices SET bill_discount=?, discount_reason=? WHERE id=?",
+                             (bill_discount, (discount_reason or "").strip() or None, invoice_id))
             if credit_amount > 0:
                 conn.execute(
                     "UPDATE customers SET credit_balance = ROUND(credit_balance + ?, 2) WHERE id=?",
@@ -855,6 +1031,8 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: int, staff_id: int | None
         # Points earned are taken back; points and voucher money spent are given back.
         loyalty_module.reverse_by_invoice(conn, invoice_id, reason=f"Void {inv['invoice_no']}")
         loyalty_module.restore_voucher_for_invoice(conn, invoice_id, 1.0, reason=f"Void {inv['invoice_no']}")
+        from . import promotions_engine
+        promotions_engine.reverse_usage(conn, invoice_id)
         conn.execute("UPDATE invoices SET voided=1 WHERE id=?", (invoice_id,))
         conn.execute(
             "INSERT INTO invoice_voids (invoice_id, uuid, voided_at, staff_id, reason) VALUES (?,?,?,?,?)",
@@ -995,13 +1173,18 @@ def return_items(
         money_refund = m.money(total_refund - redeemed_back)
         # If the original sale had a credit portion, reduce the customer's
         # outstanding balance by the refunded amount rather than handing back cash.
+        credit_reduced = 0.0
         if inv["customer_id"] is not None and inv["payment_type"] in ("credit", "mixed"):
             credit_charged = m.money(inv["net_total"] - inv["cash_paid"])
             if credit_charged > 0 and money_refund > 0:
+                credit_reduced = m.money(min(money_refund, credit_charged))
                 conn.execute(
                     "UPDATE customers SET credit_balance = ROUND(credit_balance - ?, 2) WHERE id=?",
-                    (min(money_refund, credit_charged), inv["customer_id"]),
+                    (credit_reduced, inv["customer_id"]),
                 )
+        # What actually left the drawer, for the cash-up (3.0).
+        conn.execute("UPDATE credit_notes SET cash_refund=?, credit_reduced=?, redeemed_back=? WHERE id=?",
+                     (m.money(money_refund - credit_reduced), credit_reduced, redeemed_back, credit_note_id))
         conn.commit()
     except BaseException:
         _safe_rollback(conn)

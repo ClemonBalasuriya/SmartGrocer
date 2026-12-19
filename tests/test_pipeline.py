@@ -455,7 +455,7 @@ def test_staff_add_reset_pin_and_deactivate():
     assert conn.execute("SELECT active FROM staff WHERE id=?", (sid,)).fetchone()["active"] == 0
 
     try:
-        staff.add_staff(conn, "Nobody", "manager", "1111")
+        staff.add_staff(conn, "Nobody", "janitor", "1111")  # "manager" is a real role since 3.0
         assert False, "should have rejected an unknown role"
     except ValueError:
         pass

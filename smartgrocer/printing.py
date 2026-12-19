@@ -134,5 +134,11 @@ def print_invoice(conn, invoice_id: int, *, duplicate: bool = False, open_drawer
     send(receipt_bytes(text, open_drawer=open_drawer), config)
 
 
+def print_text(text: str, *, open_drawer: bool = False) -> None:
+    """Print any plain-text slip (X/Z report, voucher, shift hand-over)."""
+    config = load_config()
+    send(receipt_bytes(text, open_drawer=open_drawer), config)
+
+
 def open_drawer(config: dict | None = None) -> None:
     send(INIT + DRAWER_KICK, config)

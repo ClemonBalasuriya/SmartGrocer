@@ -10,6 +10,7 @@ Professional POS layout:
 
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from datetime import datetime
 from tkinter import messagebox
@@ -51,6 +52,8 @@ NAV_ITEMS = [
     ("🏷️ Offers",       "offers",      screens.OffersScreen,       "Promos"),
     ("⏰ Promotions",   "promotions",  screens.PromotionsScreen,   "Promos"),
     ("🔗 Bundles",      "bundles",     screens.BundlesScreen,      "Promos"),
+    ("🎯 Promo Rules",  "promo_rules", screens.PromoRulesScreen,   "Promos"),
+    ("⭐ Loyalty",      "loyalty",     screens.LoyaltyScreen,      "Promos"),
     # Analytics
     ("📈 Forecast",     "forecasting", screens.ForecastingScreen,  "Analytics"),
     # System
@@ -639,6 +642,11 @@ class SmartGrocerApp(ctk.CTk):
                 messagebox.showwarning("Day Closed — Cash Variance Found", msg)
             else:
                 messagebox.showinfo("Day Closed — Cash Matches", msg)
+            try:  # 3.0: the Z report, ready to print
+                screens.show_text_report(self, "Z Report", cash_drawer.report_text(
+                    cash_drawer.session_report(self.conn, session["id"])))
+            except Exception:
+                logging.getLogger("smartgrocer").exception("Z report")
             self.logged_in = False
             self.refresh_day_status()
             self.refresh_current_frame()
@@ -741,6 +749,19 @@ class SmartGrocerApp(ctk.CTk):
                 from ..dashboard import analytics
                 return analytics.refresh_if_stale(db_path)
             screens.run_in_background(self, analytics_work, lambda _r: None, lambda _e: None)
+
+            def loyalty_work():
+                # 3.0: keep Silver/Gold/Platinum up to date and give today's birthday points
+                # (own connection - this runs off the main thread).
+                from .. import loyalty
+                c = db.get_conn(db_path, check_same_thread=False)
+                try:
+                    loyalty.refresh_tiers(c)
+                    return loyalty.birthday_rewards(c)
+                finally:
+                    c.close()
+            screens.run_in_background(self, loyalty_work, lambda _r: None,
+                                      lambda e: logging.getLogger("smartgrocer").warning("loyalty tick: %s", e))
         self.after(self._AUTO_BACKUP_CHECK_INTERVAL_MS, self._auto_backup_tick)
 
     def _schedule_offline_sync_check(self):

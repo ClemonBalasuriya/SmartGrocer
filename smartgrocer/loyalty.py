@@ -505,3 +505,94 @@ def voucher_to_points(conn, code: str, customer_id: int, *, commit: bool = True)
     if commit:
         conn.commit()
     return pts
+
+
+# ---------------------------------------------------------------------------
+# Tiers (Silver / Gold / Platinum) and birthday rewards - 3.0
+# ---------------------------------------------------------------------------
+
+def tiers(conn) -> list:
+    try:
+        return conn.execute("SELECT * FROM loyalty_tiers ORDER BY sort_order").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def save_tier(conn, name: str, *, min_spend_12m: float, points_multiplier: float, birthday_points: int) -> None:
+    if name not in ("silver", "gold", "platinum"):
+        raise ValueError("Tier must be silver, gold or platinum.")
+    if min_spend_12m < 0 or points_multiplier <= 0 or birthday_points < 0:
+        raise ValueError("Tier values must be positive.")
+    conn.execute("UPDATE loyalty_tiers SET min_spend_12m=?, points_multiplier=?, birthday_points=? WHERE name=?",
+                 (money(min_spend_12m), float(points_multiplier), int(birthday_points), name))
+    conn.commit()
+
+
+def spend_12m(conn, customer_id: int, as_of: str | None = None) -> float:
+    end = as_of or _now()
+    start = (datetime.fromisoformat(end) - timedelta(days=365)).isoformat(timespec="seconds")
+    row = conn.execute(
+        "SELECT COALESCE(SUM(net_total),0) FROM invoices WHERE customer_id=? AND voided=0 AND datetime >= ? "
+        "AND datetime <= ?", (customer_id, start, end)).fetchone()
+    return money(row[0] or 0)
+
+
+def tier_for_spend(conn, spend: float) -> str | None:
+    best = None
+    for t in tiers(conn):
+        if spend >= t["min_spend_12m"]:
+            best = t["name"]
+    return best
+
+
+def customer_tier(conn, customer_id: int | None) -> str | None:
+    if customer_id is None:
+        return None
+    try:
+        row = conn.execute("SELECT tier FROM customers WHERE id=?", (customer_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
+def tier_multiplier(conn, customer_id: int | None) -> float:
+    tier = customer_tier(conn, customer_id)
+    for t in tiers(conn):
+        if t["name"] == tier:
+            return float(t["points_multiplier"] or 1)
+    return 1.0
+
+
+def refresh_tiers(conn, as_of: str | None = None) -> dict:
+    """Re-work every customer's tier from their last 12 months of spending.
+    Safe to run any time (the till runs it a few times a day)."""
+    changed = {}
+    for c in conn.execute("SELECT id, tier FROM customers").fetchall():
+        new = tier_for_spend(conn, spend_12m(conn, c["id"], as_of))
+        if new != c["tier"]:
+            conn.execute("UPDATE customers SET tier=? WHERE id=?", (new, c["id"]))
+            changed[c["id"]] = new
+    conn.commit()
+    return changed
+
+
+def birthday_rewards(conn, today: str | None = None) -> int:
+    """Give birthday points (by tier; customers without a tier get the
+    Silver amount) to customers whose birthday is today. Once a year each.
+    Only when loyalty is switched on. Returns how many were rewarded."""
+    if not settings(conn)["loyalty_enabled"]:
+        return 0
+    day = (today or _now())[:10]
+    mmdd = day[5:10]
+    by_tier = {t["name"]: int(t["birthday_points"] or 0) for t in tiers(conn)}
+    default = by_tier.get("silver", 0)
+    n = 0
+    for c in conn.execute("SELECT id, birthday, tier FROM customers WHERE birthday IS NOT NULL").fetchall():
+        b = (c["birthday"] or "").strip()
+        if b[-5:] != mmdd:
+            continue
+        pts = by_tier.get(c["tier"], default)
+        if pts > 0 and award_bonus(conn, c["id"], pts, "Happy birthday!", ref=f"birthday-{day[:4]}", commit=False):
+            n += 1
+    conn.commit()
+    return n

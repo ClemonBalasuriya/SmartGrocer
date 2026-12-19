@@ -42,7 +42,12 @@ class RemoteRow:
         self._data = data
 
     def __getitem__(self, key):
+        if isinstance(key, int):  # row[0], like sqlite3.Row (3.0 code uses both)
+            return list(self._data.values())[key]
         return self._data[key]
+
+    def __len__(self):
+        return len(self._data)
 
     def keys(self):
         return self._data.keys()
@@ -64,6 +69,14 @@ class RemoteCursor:
         self.rowcount = rowcount
         self._rows = rows or []
         self._pos = 0
+
+    def __iter__(self):
+        """`for row in conn.execute(...)` works the same as on sqlite3."""
+        while True:
+            row = self.fetchone()
+            if row is None:
+                return
+            yield row
 
     def fetchone(self) -> Optional[RemoteRow]:
         if self._pos >= len(self._rows):

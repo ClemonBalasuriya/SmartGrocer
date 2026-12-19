@@ -598,9 +598,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # price, so there's nothing to doubt about rows that predate it.
         conn.execute("ALTER TABLE products ADD COLUMN price_verified INTEGER NOT NULL DEFAULT 1")
     conn.commit()
+    # SmartGrocer 3.0 additions (loyalty tiers, promotions, purchasing, roles...).
+    from . import schema_v3
+    schema_v3.apply(conn)
 
 
-SCHEMA_VERSION = 2  # 1 = everything before Dec 2026; 2 = core-hardening
+SCHEMA_VERSION = 3  # 1 = before Dec 2026; 2 = core-hardening; 3 = SmartGrocer 3.0 feature build
+_SCHEMA_NOTES = {
+    2: "core-hardening: uuid, login lockout, hashed PINs",
+    3: "3.0: loyalty/vouchers as tenders, cash movements, shifts, roles, promotions, purchase orders",
+}
 
 
 def _record_schema_version(conn: sqlite3.Connection, version: int, note: str) -> None:
@@ -654,7 +661,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     # an older database) and flag weak ones for a change at next login.
     from . import staff as staff_module  # local import: staff never imports db
     staff_module.hash_plaintext_pins(conn)
-    _record_schema_version(conn, SCHEMA_VERSION, "core-hardening: uuid, login lockout, hashed PINs")
+    for version, note in _SCHEMA_NOTES.items():
+        _record_schema_version(conn, version, note)
 
 
 def reset_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:

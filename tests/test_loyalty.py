@@ -194,3 +194,37 @@ def test_loyalty_off_by_default_on_a_new_shop():
     inv = _sale(conn, pid, cid)
     assert inv.points_earned == 0
     assert isinstance(conn, sqlite3.Connection)
+
+
+def test_full_3_0_sale_from_a_real_cashier_till_connection():
+    """Points, voucher, promotion, bill discount, reference and a return,
+    all over the real Main Till network connection (netserver/netclient)."""
+    from smartgrocer import netclient, netserver
+    from smartgrocer import promotions_engine as pe
+    conn, path = _empty_db()
+    loyalty.update_settings(conn, enabled=True, points_per_lkr=1, min_purchase=0, points_per_redemption=100,
+                            redemption_value_lkr=10, max_redeem_lkr=0, points_expiry_days=0)
+    cid = customers.add_customer(conn, "Remote", "0779999999", "x", 100000)
+    pid = _product(conn, "RM1", "Milk", 250, 20)
+    pe.save_rule(conn, name="Milk BOGO", kind="bogo", config={"products": [pid]})
+    v = loyalty.issue_voucher(conn, customer_id=cid, amount=100, reason="gift")
+    server = netserver.NetDBServer(path)
+    server.start(port=0)
+    try:
+        remote = netclient.RemoteConnection("127.0.0.1", server.port, server.pairing_code)
+        first = pos.create_invoice(remote, 1, [pos.CartLine(pid, 1)], customer_id=cid)
+        assert loyalty.balance(remote, cid) == 250
+        inv = pos.create_invoice(remote, 1, [pos.CartLine(pid, 2)], customer_id=cid, apply_promotions=True,
+                                 loyalty_points_redeem=200, voucher_code=v["code"], bill_discount=10,
+                                 discount_reason="test", payments=[("card", 120, "slip 7")])
+        assert inv.net_total == 240.0                      # 500 - 250 BOGO - 10 bill discount
+        assert inv.points_value == 20.0 and inv.voucher_value == 100.0 and inv.amount_due == 120.0
+        pays = {r["method"]: (r["amount"], r["reference"]) for r in conn.execute(
+            "SELECT * FROM invoice_payments WHERE invoice_id=?", (inv.invoice_id,))}
+        assert pays == {"card": (120.0, "slip 7"), "points": (20.0, None), "voucher": (100.0, None)}
+        pos.void_invoice(remote, inv.invoice_id)
+        assert loyalty.balance(remote, cid) == 250
+        assert loyalty.get_voucher(remote, v["code"])["balance"] == 100.0
+        assert first.invoice_id
+    finally:
+        server.stop()

@@ -6,10 +6,11 @@ for the testing caveat on this GUI layer.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 import threading
 import tkinter as tk
 from datetime import date
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 
@@ -1394,7 +1395,7 @@ def prompt_split_payment(parent, total: float) -> list[tuple[str, float]] | None
     result: dict = {"payments": None}
     dialog = ctk.CTkToplevel(parent)
     dialog.title("Split / Mixed Payment")
-    fit_dialog(dialog, 360, 340)
+    fit_dialog(dialog, 480, 430)
     dialog.configure(fg_color=theme.BG_LIGHT)
     dialog.grab_set()
 
@@ -1408,25 +1409,34 @@ def prompt_split_payment(parent, total: float) -> list[tuple[str, float]] | None
                  font=ctk.CTkFont(size=14, weight="bold"), text_color=theme.NAVY_DARK).pack(pady=(16, 10))
 
     method_vars: dict[str, tk.StringVar] = {}
-    for method in ["cash", "card", "cheque", "credit"]:
+    ref_vars: dict[str, tk.StringVar] = {}
+    labels = {"cash": "Cash", "card": "Card", "bank": "Bank transfer", "qr": "LankaQR", "cheque": "Cheque",
+              "credit": "Credit"}
+    for method in ["cash", "card", "bank", "qr", "cheque", "credit"]:
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=4)
-        ctk.CTkLabel(row, text=method.capitalize() + ":", width=70, anchor="w",
+        ctk.CTkLabel(row, text=labels[method] + ":", width=100, anchor="w",
                      text_color=theme.TEXT_DARK).pack(side="left")
         v = tk.StringVar(value="0")
-        ctk.CTkEntry(row, textvariable=v, width=140).pack(side="left")
+        ctk.CTkEntry(row, textvariable=v, width=100).pack(side="left")
         method_vars[method] = v
+        if method in ("card", "bank", "qr", "cheque"):
+            r = tk.StringVar(value="")
+            ctk.CTkEntry(row, textvariable=r, width=130, placeholder_text="reference / slip no").pack(
+                side="left", padx=(6, 0))
+            ref_vars[method] = r
 
     def submit():
         try:
-            payments = [(m, float(v.get())) for m, v in method_vars.items() if float(v.get() or 0) > 0]
+            payments = [(m, float(v.get()), ref_vars[m].get().strip() if m in ref_vars else "")
+                        for m, v in method_vars.items() if float(v.get() or 0) > 0]
         except ValueError:
             messagebox.showerror("Invalid amount", "Enter numbers only.")
             return
         if not payments:
             messagebox.showerror("Nothing entered", "Enter at least one payment amount.")
             return
-        paid_sum = round(sum(a for _, a in payments), 2)
+        paid_sum = round(sum(p[1] for p in payments), 2)
         if abs(paid_sum - total) > 0.01:
             messagebox.showerror("Amount mismatch",
                                   f"Payments total LKR {paid_sum:,.2f}, expected LKR {total:,.2f}.")
@@ -1825,6 +1835,9 @@ class POSScreen(BaseScreen):
         styled_button(eq_row, "\u270e Update Qty", self.update_selected_line_qty,
                       kind="secondary", height=30,
                       font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side="left")
+        styled_button(eq_row, "\u20a8 Change Price", self.change_selected_line_price,
+                      kind="secondary", height=30,
+                      font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side="left", padx=(6, 0))
         styled_button(eq_row, "\u2715 Remove", self.remove_selected_line,
                       kind="danger", height=30,
                       font=ctk.CTkFont(family="Segoe UI", size=10)).pack(side="left", padx=6)
@@ -2082,7 +2095,10 @@ class POSScreen(BaseScreen):
         return self._current_role() == "owner"
 
     def _is_admin(self) -> bool:
-        return self._current_role() in ("admin", "owner")
+        """True when the logged-in person may use this screen's manager buttons
+        (SCREEN_PRIVILEGE["pos"] in permissions.py - the Owner can change who has it)."""
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["pos"])
 
     def _on_customer_changed(self):
         self._update_customer_found_label()
@@ -2682,6 +2698,7 @@ class POSScreen(BaseScreen):
         self.refresh_cart()
 
     def refresh_cart(self):
+        self._apply_customer_prices()
         tree_clear(self.cart_tree)
         total = 0.0
         total_qty = sum(line["qty"] for line in self.cart)
@@ -2712,7 +2729,9 @@ class POSScreen(BaseScreen):
         # Scroll to last row so cashier sees the item just added
         if self.cart:
             self.cart_tree.see(str(len(self.cart) - 1))
-        self.total_label.configure(text=f"Net Total: LKR {total:,.2f}")
+        promo = self._promotion_preview()
+        self.total_label.configure(text=f"Net Total: LKR {total - promo:,.2f}"
+                                   + (f"   (promotions -{promo:,.2f})" if promo else ""))
         self._update_payable_label()
 
     def _manual_discount_amount(self, total: float) -> float:
@@ -2739,8 +2758,75 @@ class POSScreen(BaseScreen):
         the actual amount to collect before hitting Checkout rather than
         finding out only after confirming payment."""
         total = sum(line["qty"] * line["unit_price"] - line.get("discount", 0.0) for line in self.cart)
+        total -= self._promotion_preview()
         payable = max(0.0, total - self._manual_discount_amount(total))
         self.payable_label.configure(text=f"TOTAL: LKR {payable:,.2f}")
+
+    def _promotion_preview(self) -> float:
+        """Savings from promotion rules (promotions_engine) for the cart as
+        it stands - the same calculation checkout makes."""
+        if not self.cart:
+            return 0.0
+        try:
+            from .. import promotions_engine
+            row = self._selected_customer_row() if hasattr(self, "customer_var") else None
+            cid = row["id"] if row is not None else None
+            lines = []
+            for line in self.cart:
+                p = self.conn.execute("SELECT category FROM products WHERE id=?", (line["product_id"],)).fetchone()
+                lines.append(promotions_engine.Line(product_id=line["product_id"], qty=line["qty"],
+                                                    unit_price=line["unit_price"],
+                                                    category=p["category"] if p else None,
+                                                    discount=line.get("discount", 0.0)))
+            promotions_engine.evaluate(self.conn, lines, customer_id=cid,
+                                       tier=loyalty_module.customer_tier(self.conn, cid))
+            return round(sum(ln.extra for ln in lines), 2)
+        except Exception:
+            return 0.0
+
+    def _apply_customer_prices(self):
+        """A customer with special prices (Customers -> Special Prices) sees
+        them on screen as soon as they are chosen; checkout charges the same
+        prices (pos.create_invoice reads customer_prices too)."""
+        row = self._selected_customer_row() if hasattr(self, "customer_var") else None
+        cid = row["id"] if row is not None else None
+        special = pos._customer_prices(self.conn, cid, [ln["product_id"] for ln in self.cart]) if cid else {}
+        for line in self.cart:
+            if line.get("price_override") is not None:
+                continue
+            if line["product_id"] in special:
+                line.setdefault("tier_price", line["unit_price"])
+                line["unit_price"] = special[line["product_id"]]
+            elif "tier_price" in line:
+                line["unit_price"] = line.pop("tier_price")
+
+    def change_selected_line_price(self):
+        """Change the price of one line (damaged pack, price-match). Needs
+        the sale.price_override permission or a manager's PIN, and a reason;
+        both are kept on the invoice line."""
+        sel = self.cart_tree.selection()
+        if not sel:
+            messagebox.showwarning("No line selected", "Select a line in the checkout list first.")
+            return
+        line = self.cart[int(sel[0])]
+        new_price = simpledialog.askfloat("Change price", f"New unit price for {line['name']} (LKR):",
+                                          parent=self, minvalue=0.0, initialvalue=line["unit_price"])
+        if new_price is None:
+            return
+        reason = simpledialog.askstring("Reason", "Why is the price changed? (kept on the invoice)", parent=self)
+        if not reason or not reason.strip():
+            messagebox.showwarning("Reason needed", "A reason is needed to change a price.")
+            return
+        staff_id = self.app.current_staff_id
+        if not permissions_module.can(self.conn, staff_id, "sale.price_override"):
+            if not ask_manager_approval(self, self.conn, "sale.price_override", for_staff_id=staff_id,
+                                        details=f"{line['name']}: {line['unit_price']:.2f} -> {new_price:.2f}"):
+                return
+        line.setdefault("list_price", line["unit_price"])
+        line["unit_price"] = round(new_price, 2)
+        line["price_override"] = round(new_price, 2)
+        line["override_reason"] = reason.strip()
+        self.refresh_cart()
 
     def _on_cart_line_selected(self):
         sel = self.cart_tree.selection()
@@ -2806,9 +2892,11 @@ class POSScreen(BaseScreen):
             return
         staff_id = self.app.current_staff_id
         customer_row = self._selected_customer_row()
-        cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0))
+        cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0),
+                                   unit_price=c.get("price_override"), override_reason=c.get("override_reason", ""))
                       for c in self.cart]
         net_total = sum(c["qty"] * c["unit_price"] - c.get("discount", 0.0) for c in self.cart)
+        net_total -= self._promotion_preview()
 
         try:
             raw_discount = round(float(self.manual_discount_var.get() or "0"), 2)
@@ -2834,53 +2922,64 @@ class POSScreen(BaseScreen):
         if manual_discount > net_total + 1e-6:
             messagebox.showerror("Invalid discount", "Discount can't be more than the sale's total.")
             return
+        discount_reason = ""
         if manual_discount > 0:
-            # Spread it across the cart lines rather than tacking it on as
-            # a separate, unexplained number: each line's stored discount
-            # (already possibly non-zero from an Offer) grows by its share
-            # of this sale's total, so it lands in invoice_items/the
-            # receipt the same auditable way an Offer discount does. The
-            # last line absorbs whatever rounding leaves over so the
-            # pieces always add back up to the exact amount typed in.
-            line_totals = [c["qty"] * c["unit_price"] - c.get("discount", 0.0) for c in self.cart]
-            total_of_lines = sum(line_totals) or 1.0
-            remaining = manual_discount
-            for i, line_total in enumerate(line_totals):
-                if i == len(cart_lines) - 1:
-                    share = round(remaining, 2)
-                else:
-                    share = round(manual_discount * (line_total / total_of_lines), 2)
-                    remaining -= share
-                cart_lines[i].discount += share
+            # 3.0: the bill discount is stored on the invoice with its reason
+            # (pos spreads it over the lines so returns refund the real price).
+            discount_reason = simpledialog.askstring(
+                "Discount reason", f"Reason for the LKR {manual_discount:,.2f} discount (kept on the invoice):",
+                parent=self) or ""
             net_total = round(net_total - manual_discount, 2)
+
+        try:
+            redeem_points = int(self.loyalty_points_var.get().strip() or "0")
+        except ValueError:
+            messagebox.showerror("Invalid loyalty points", "Loyalty points must be a whole number.")
+            return
+        if redeem_points < 0:
+            messagebox.showerror("Invalid loyalty points", "Loyalty points cannot be negative.")
+            return
+        voucher_code = self.voucher_code_var.get().strip() or None
+        try:
+            points_value, voucher_value = pos.quote_redemptions(
+                self.conn, customer_row["id"] if customer_row else None, redeem_points, voucher_code,
+                round(net_total, 2))
+        except ValueError as e:
+            messagebox.showerror("Points / voucher", str(e))
+            return
+        due_now = round(net_total - points_value - voucher_value, 2)
 
         payment_choice = self.payment_var.get()
         payments = None
         payment_type = payment_choice
         cash_paid = None
         if payment_choice == "split":
-            payments = prompt_split_payment(self, round(net_total, 2))
+            payments = prompt_split_payment(self, due_now)
             if payments is None:
                 return  # cashier cancelled the split-payment dialog
         elif payment_choice == "credit":
             cash_paid = 0.0
 
+        sale_kwargs = dict(
+            staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
+            payment_type=payment_type, customer_name=customer_row["name"] if customer_row else "Walk-in",
+            customer_id=customer_row["id"] if customer_row else None, cash_paid=cash_paid, payments=payments,
+            loyalty_points_redeem=redeem_points, voucher_code=voucher_code,
+            bill_discount=manual_discount, discount_reason=discount_reason,
+            apply_promotions=True,
+        )
+        warnings = pos.price_warnings(self.conn, cart_lines, self.tier_var.get())
+        if warnings and not messagebox.askyesno(
+                "Price check", "\n".join(warnings[:8]) + "\n\nContinue with this sale?", parent=self):
+            return
         try:
             try:
-                redeem_points = int(self.loyalty_points_var.get().strip() or "0")
-            except ValueError:
-                messagebox.showerror("Invalid loyalty points", "Loyalty points must be a whole number.")
-                return
-            if redeem_points < 0:
-                messagebox.showerror("Invalid loyalty points", "Loyalty points cannot be negative.")
-                return
-            result = pos.create_invoice(
-                self.conn, staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
-                payment_type=payment_type, customer_name=customer_row["name"] if customer_row else "Walk-in",
-                customer_id=customer_row["id"] if customer_row else None, cash_paid=cash_paid, payments=payments,
-                loyalty_points_redeem=redeem_points,
-                voucher_code=self.voucher_code_var.get().strip() or None,
-            )
+                result = pos.create_invoice(self.conn, **sale_kwargs)
+            except pos.PriceRuleError as e:
+                if not permissions_module.can(self.conn, staff_id, "sale.below_cost") and not ask_manager_approval(
+                        self, self.conn, "sale.below_cost", for_staff_id=staff_id, details=str(e)[:200]):
+                    return
+                result = pos.create_invoice(self.conn, price_approved=True, **sale_kwargs)
         except pos.InsufficientStockError as e:
             messagebox.showerror("Insufficient stock", str(e))
             return
@@ -3375,7 +3474,10 @@ class InventoryScreen(BaseScreen):
         return row["role"] if row else None
 
     def _is_admin(self) -> bool:
-        return self._current_role() in ("admin", "owner")
+        """True when the logged-in person may use this screen's manager buttons
+        (SCREEN_PRIVILEGE["inventory"] in permissions.py - the Owner can change who has it)."""
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["inventory"])
 
     def _is_owner(self) -> bool:
         return self._current_role() == "owner"
@@ -4787,6 +4889,17 @@ class ReportsScreen(BaseScreen):
         styled_button(top, "Encrypted Backup", lambda: open_encrypted_backup_dialog(self),
                       kind="secondary").pack(side="left", padx=8)
 
+        drawer_row = ctk.CTkFrame(self, fg_color="transparent")
+        drawer_row.pack(fill="x", padx=12, pady=(6, 0))
+        ctk.CTkLabel(drawer_row, text="Cash drawer:", text_color=theme.TEXT_MUTED).pack(side="left", padx=(0, 6))
+        styled_button(drawer_row, "Cash In / Out", lambda: open_cash_movement_dialog(self),
+                      kind="secondary").pack(side="left", padx=4)
+        styled_button(drawer_row, "Hand Over Shift", lambda: open_shift_handover_dialog(self),
+                      kind="secondary").pack(side="left", padx=4)
+        styled_button(drawer_row, "X Report", lambda: open_x_report(self), kind="secondary").pack(side="left", padx=4)
+        styled_button(drawer_row, "Past Z Reports", lambda: open_z_report_picker(self),
+                      kind="secondary").pack(side="left", padx=4)
+
         self.cashier_row = ctk.CTkFrame(self, fg_color="transparent")
         ctk.CTkLabel(self.cashier_row, text="Staff:", text_color=theme.TEXT_DARK).pack(side="left", padx=(12, 4))
         staff_names = [r["name"] for r in self.conn.execute("SELECT name FROM staff").fetchall()] or ["Admin"]
@@ -5076,7 +5189,10 @@ class CustomersScreen(BaseScreen):
         return row["role"] if row else None
 
     def _is_admin(self) -> bool:
-        return self._current_role() in ("admin", "owner")
+        """True when the logged-in person may use this screen's manager buttons
+        (SCREEN_PRIVILEGE["customers"] in permissions.py - the Owner can change who has it)."""
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["customers"])
 
     def refresh(self):
         is_admin = self._is_admin()
@@ -5666,7 +5782,10 @@ class SuppliersScreen(BaseScreen):
         return row["role"] if row else None
 
     def _is_admin(self) -> bool:
-        return self._current_role() in ("admin", "owner")
+        """True when the logged-in person may use this screen's manager buttons
+        (SCREEN_PRIVILEGE["suppliers"] in permissions.py - the Owner can change who has it)."""
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["suppliers"])
 
     def refresh(self):
         is_admin = self._is_admin()
@@ -5961,6 +6080,9 @@ class StaffScreen(BaseScreen):
         self.contact_btn.grid(row=0, column=2, sticky="ew", padx=4)
         self.toggle_btn = styled_button(top, "Activate / Deactivate", self.toggle_active, kind="danger")
         self.toggle_btn.grid(row=0, column=3, sticky="ew", padx=(4, 0))
+        self.perm_btn = styled_button(top, "Role Permissions", lambda: open_role_permissions_dialog(self),
+                                      kind="secondary")
+        self.perm_btn.grid(row=0, column=4, sticky="ew", padx=(8, 0))
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
@@ -5981,9 +6103,9 @@ class StaffScreen(BaseScreen):
         return row["role"] if row else None
 
     def _is_admin(self) -> bool:
-        """True for Admin OR Owner - Owner is a superset of Admin's
-        privileges, so anywhere Admin can manage staff, Owner can too."""
-        return self._current_role() in ("admin", "owner")
+        """True for anyone holding "staff.manage" (Admin and Owner by default)."""
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["staff"])
 
     def _is_owner(self) -> bool:
         """Removing (deactivating) a staff member is Owner-only, same as
@@ -6054,7 +6176,8 @@ class StaffScreen(BaseScreen):
 
         ctk.CTkLabel(body, text="Role:").pack(anchor="w", padx=16, pady=(12, 0))
         role_var = tk.StringVar(value="cashier")
-        ctk.CTkOptionMenu(body, values=["cashier", "admin"], variable=role_var, width=300).pack(padx=16)
+        ctk.CTkOptionMenu(body, values=["cashier", "supervisor", "stock_manager", "accountant", "manager", "admin"],
+                          variable=role_var, width=300).pack(padx=16)
 
         ctk.CTkLabel(body, text="PIN (numbers, used to log in at the till):").pack(
             anchor="w", padx=16, pady=(12, 0))
@@ -6579,7 +6702,8 @@ class ActivityLogScreen(BaseScreen):
         return self._current_role() == "owner"
 
     def _can_view(self) -> bool:
-        return self._current_role() in ("admin", "owner")
+        return self.app.logged_in and permissions_module.can(
+            self.conn, self.app.current_staff_id, permissions_module.SCREEN_PRIVILEGE["audit"])
 
     def refresh(self):
         can_view = self._can_view()
@@ -6759,9 +6883,10 @@ def ask_manager_approval(parent, conn, permission: str, *, for_staff_id, details
     """Modal 'Manager approval' box: an Admin (or the Owner, if owner_only)
     picks their name and types their PIN. Returns True if approved. The
     approval is written to the Activity Log by permissions.approve."""
-    managers = [m for m in permissions_module.managers(conn) if not owner_only or m["role"] == "owner"]
+    managers = [m for m in permissions_module.managers(conn, permission)
+                if (not owner_only or m["role"] == "owner") and m["id"] != for_staff_id]
     if not managers:
-        messagebox.showerror("No manager account", "There is no active Admin/Owner account to approve this.")
+        messagebox.showerror("No manager account", "Nobody else on the staff list is allowed to approve this.")
         return False
     dialog = ctk.CTkToplevel(parent)
     dialog.title("Manager approval")
@@ -7284,3 +7409,600 @@ def open_encrypted_backup_dialog(screen) -> None:
         dialog.destroy()
 
     styled_button(dialog, "Choose Folder and Save", save, kind="primary").pack(pady=16)
+
+
+
+# ---------------------------------------------------------------------------
+# 3.0 cash drawer dialogs: cash in/out, shift hand-over, X and Z reports
+# ---------------------------------------------------------------------------
+
+def show_text_report(parent, title: str, text: str) -> None:
+    """A read-only text window with Print (thermal printer if set up,
+    otherwise a text file opened for printing)."""
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title(title)
+    fit_dialog(dialog, 460, 620)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    box = ctk.CTkTextbox(dialog, font=ctk.CTkFont(family="Consolas", size=12))
+    box.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+    box.insert("1.0", text)
+    box.configure(state="disabled")
+
+    def do_print():
+        try:
+            if printing_module.is_configured():
+                printing_module.print_text(text)
+            else:
+                import tempfile
+                path = Path(tempfile.gettempdir()) / (title.replace(" ", "_") + ".txt")
+                path.write_text(text, encoding="utf-8")
+                receipts_module.open_for_printing(path)
+        except Exception as e:
+            messagebox.showwarning("Not printed", str(e), parent=dialog)
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Print", do_print, kind="primary").pack(side="left", padx=6)
+    styled_button(row, "Close", dialog.destroy, kind="secondary").pack(side="left", padx=6)
+
+
+def _logged_in_staff(parent):
+    app = getattr(parent, "app", None)
+    if app is None or not app.logged_in:
+        messagebox.showwarning("Not logged in", "Log in first.", parent=parent)
+        return None
+    return app.current_staff_id
+
+
+def open_cash_movement_dialog(parent) -> None:
+    staff_id = _logged_in_staff(parent)
+    if staff_id is None:
+        return
+    conn = parent.conn
+    if cash_drawer_module.get_open_session(conn) is None:
+        messagebox.showwarning("Day not open", "Open the day (cash drawer) first.", parent=parent)
+        return
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Cash In / Out")
+    fit_dialog(dialog, 380, 330)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    kind_var = tk.StringVar(value="out")
+    ctk.CTkSegmentedButton(dialog, values=["in", "out"], variable=kind_var).pack(pady=(16, 8))
+    ctk.CTkLabel(dialog, text="Amount (LKR)", text_color=theme.TEXT_DARK).pack()
+    amount_var = tk.StringVar()
+    ctk.CTkEntry(dialog, textvariable=amount_var, width=260).pack(pady=(2, 8))
+    ctk.CTkLabel(dialog, text="Reason", text_color=theme.TEXT_DARK).pack()
+    reason_var = tk.StringVar()
+    ctk.CTkEntry(dialog, textvariable=reason_var, width=260,
+                 placeholder_text="float top-up / bank deposit / bought milk").pack(pady=(2, 8))
+
+    def submit():
+        try:
+            amount = float(amount_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid amount", "Enter a number.", parent=dialog)
+            return
+        approved_by = None
+        if not permissions_module.can(conn, staff_id, "drawer.cash_move"):
+            if not ask_manager_approval(dialog, conn, "drawer.cash_move", for_staff_id=staff_id,
+                                        details=f"cash {kind_var.get()} LKR {amount:,.2f}"):
+                return
+            approved_by = -1  # approved by PIN; the approval itself is in the activity log
+        try:
+            try:
+                cash_drawer_module.add_cash_movement(conn, kind=kind_var.get(), amount=amount,
+                                                     reason=reason_var.get(), staff_id=staff_id,
+                                                     approved_by=None if approved_by == -1 else approved_by)
+            except cash_drawer_module.ApprovalNeeded as e:
+                if approved_by is None and not ask_manager_approval(
+                        dialog, conn, "drawer.cash_move", for_staff_id=staff_id, details=str(e)):
+                    return
+                cash_drawer_module.add_cash_movement(conn, kind=kind_var.get(), amount=amount,
+                                                     reason=reason_var.get(), staff_id=staff_id,
+                                                     approved_by=staff_id)
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e), parent=dialog)
+            return
+        if kind_var.get() == "out" and printing_module.is_configured():
+            try:
+                printing_module.open_drawer()
+            except Exception:
+                pass
+        messagebox.showinfo("Saved", f"Cash {kind_var.get()} of LKR {amount:,.2f} recorded.", parent=dialog)
+        dialog.destroy()
+
+    styled_button(dialog, "Save", submit, kind="success").pack(pady=10)
+
+
+def open_shift_handover_dialog(parent) -> None:
+    staff_id = _logged_in_staff(parent)
+    if staff_id is None:
+        return
+    conn = parent.conn
+    session = cash_drawer_module.get_open_session(conn)
+    if session is None:
+        messagebox.showwarning("Day not open", "Open the day (cash drawer) first.", parent=parent)
+        return
+    shift = cash_drawer_module.current_shift(conn, session["id"])
+    if shift is None:
+        if messagebox.askyesno("Start shift", "No shift is running. Start your shift now?", parent=parent):
+            cash_drawer_module.start_shift(conn, staff_id)
+        return
+    staff_rows = conn.execute("SELECT id, name FROM staff WHERE active=1 ORDER BY name").fetchall()
+    names = ["(nobody - drawer stays with day)"] + [r["name"] for r in staff_rows]
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Hand Over Shift")
+    fit_dialog(dialog, 400, 340)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    ctk.CTkLabel(dialog, text=f"Shift of {shift['staff_name']} since {shift['started_at'][11:16]}",
+                 text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=13, weight="bold")).pack(pady=(16, 8))
+    ctk.CTkLabel(dialog, text="Cash counted in the drawer now (LKR)", text_color=theme.TEXT_DARK).pack()
+    counted_var = tk.StringVar()
+    ctk.CTkEntry(dialog, textvariable=counted_var, width=260).pack(pady=(2, 8))
+    ctk.CTkLabel(dialog, text="Next cashier", text_color=theme.TEXT_DARK).pack()
+    next_var = tk.StringVar(value=names[0])
+    ctk.CTkOptionMenu(dialog, values=names, variable=next_var, width=260).pack(pady=(2, 8))
+
+    def submit():
+        try:
+            counted = float(counted_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid amount", "Enter a number.", parent=dialog)
+            return
+        nxt = next((r["id"] for r in staff_rows if r["name"] == next_var.get()), None)
+        res = cash_drawer_module.hand_over(conn, counted_cash=counted, next_staff_id=nxt)
+        msg = (f"Expected: LKR {res['expected_cash']:,.2f}\nCounted:  LKR {res['counted_cash']:,.2f}\n"
+               f"Over/short: LKR {res['variance']:,.2f}")
+        (messagebox.showwarning if abs(res["variance"]) > 0.01 else messagebox.showinfo)(
+            "Shift handed over", msg, parent=dialog)
+        dialog.destroy()
+
+    styled_button(dialog, "Hand Over", submit, kind="success").pack(pady=10)
+
+
+def open_x_report(parent) -> None:
+    staff_id = _logged_in_staff(parent)
+    if staff_id is None:
+        return
+    if not permissions_module.can(parent.conn, staff_id, "reports.x"):
+        messagebox.showwarning("Not allowed", "Your role can't print X reports.", parent=parent)
+        return
+    try:
+        rep = cash_drawer_module.session_report(parent.conn)
+    except ValueError as e:
+        messagebox.showwarning("No open day", str(e), parent=parent)
+        return
+    show_text_report(parent, "X Report", cash_drawer_module.report_text(rep))
+
+
+def open_z_report_picker(parent) -> None:
+    rows = [r for r in cash_drawer_module.session_history(parent.conn, 60) if r["closed_at"]]
+    if not rows:
+        messagebox.showinfo("No closed days", "No day has been closed yet.", parent=parent)
+        return
+    labels = [f"{r['closed_at'][:16]}  (#{r['id']})" for r in rows]
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Z Reports")
+    fit_dialog(dialog, 360, 200)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    var = tk.StringVar(value=labels[0])
+    ctk.CTkOptionMenu(dialog, values=labels, variable=var, width=300).pack(pady=20)
+
+    def show():
+        sid = rows[labels.index(var.get())]["id"]
+        dialog.destroy()
+        show_text_report(parent, "Z Report", cash_drawer_module.report_text(
+            cash_drawer_module.session_report(parent.conn, sid)))
+
+    styled_button(dialog, "Show", show, kind="primary").pack()
+
+
+
+def open_role_permissions_dialog(parent) -> None:
+    """Owner-only: switch permissions on or off per role. Changes apply at
+    once on every till and are written to the activity log."""
+    staff_id = _logged_in_staff(parent)
+    if staff_id is None:
+        return
+    conn = parent.conn
+    if permissions_module.role_of(conn, staff_id) != "owner":
+        messagebox.showwarning("Owner only", "Only the Owner can change role permissions.", parent=parent)
+        return
+    roles = [r for r in permissions_module.ROLES if r != "owner"]
+    labels = [permissions_module.ROLE_LABELS[r] for r in roles]
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Role Permissions")
+    fit_dialog(dialog, 560, 680)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    role_var = tk.StringVar(value=labels[-1])
+    ctk.CTkOptionMenu(dialog, values=labels, variable=role_var, width=260,
+                      command=lambda *_: load()).pack(pady=(14, 6))
+    ctk.CTkLabel(dialog, text="Ticked = allowed. The Owner always has everything.",
+                 text_color=theme.TEXT_MUTED).pack()
+    body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+    body.pack(fill="both", expand=True, padx=12, pady=8)
+    boxes: dict[str, tk.IntVar] = {}
+    for perm, desc in permissions_module.PERMISSIONS.items():
+        v = tk.IntVar(value=0)
+        ctk.CTkCheckBox(body, text=f"{desc}   ({perm})", variable=v).pack(anchor="w", pady=2)
+        boxes[perm] = v
+
+    def current_role():
+        return roles[labels.index(role_var.get())]
+
+    def load():
+        allowed = permissions_module.matrix(conn)[current_role()]
+        for perm, v in boxes.items():
+            v.set(1 if allowed[perm] else 0)
+
+    def save():
+        role = current_role()
+        allowed = permissions_module.matrix(conn)[role]
+        changed = 0
+        for perm, v in boxes.items():
+            if bool(v.get()) != allowed[perm]:
+                permissions_module.set_permission(conn, role=role, permission=perm, allowed=bool(v.get()),
+                                                  changed_by=staff_id)
+                changed += 1
+        messagebox.showinfo("Saved", f"{changed} change(s) saved for {role_var.get()}.", parent=dialog)
+
+    def reset():
+        if messagebox.askyesno("Reset", f"Put {role_var.get()} back to the standard permissions?", parent=dialog):
+            permissions_module.reset_role(conn, current_role(), staff_id)
+            load()
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Save", save, kind="success").pack(side="left", padx=6)
+    styled_button(row, "Reset to standard", reset, kind="secondary").pack(side="left", padx=6)
+    styled_button(row, "Close", dialog.destroy, kind="secondary").pack(side="left", padx=6)
+    load()
+
+
+# ---------------------------------------------------------------------------
+# 3.0 Promotion Rules screen (promotions_engine.py) and Loyalty screen
+# ---------------------------------------------------------------------------
+
+def _product_ids_from_codes(conn, text: str) -> list[int]:
+    """'R001, S12' -> product ids; unknown codes raise with the code named."""
+    ids = []
+    for code in [c.strip() for c in (text or "").replace(";", ",").split(",") if c.strip()]:
+        row = conn.execute("SELECT id FROM products WHERE code=? OR id IN (SELECT product_id FROM product_barcodes "
+                           "WHERE barcode=?)", (code, code)).fetchone()
+        if row is None:
+            raise ValueError(f"No product with code or barcode '{code}'.")
+        ids.append(row[0])
+    return ids
+
+
+def _codes_for_ids(conn, ids) -> str:
+    if not ids:
+        return ""
+    marks = ",".join("?" * len(ids))
+    return ", ".join(r[0] for r in conn.execute(f"SELECT code FROM products WHERE id IN ({marks})", list(ids)))
+
+
+class PromoRulesScreen(BaseScreen):
+    """Rule-based promotions: buy-one-get-one, buy X get Y, bundle prices,
+    happy hours, % or LKR off - with dates, limits and stacking."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("🎯 Promotion Rules",
+                    subtitle="BOGO, buy X get Y, bundles, happy hours - applied automatically at checkout")
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=12)
+        styled_button(top, "New Promotion", lambda: self.open_editor(None), kind="primary").pack(side="left")
+        styled_button(top, "Edit Selected", self.edit_selected, kind="secondary").pack(side="left", padx=6)
+        styled_button(top, "Switch On / Off", self.toggle_selected, kind="secondary").pack(side="left")
+        styled_button(top, "Results (30 days)", self.show_results, kind="secondary").pack(side="left", padx=6)
+        tree_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
+        self.tree = make_treeview(
+            tree_frame, ["Name", "Type", "When", "Stacks", "Who", "Uses", "Status"],
+            {"Name": 200, "Type": 130, "When": 220, "Stacks": 60, "Who": 110, "Uses": 70, "Status": 80})
+        self.tree.master_frame.pack(fill="both", expand=True)
+
+    def _allowed(self) -> bool:
+        return self.app.logged_in and permissions_module.can(self.conn, self.app.current_staff_id, "promotion.manage")
+
+    def on_show(self):
+        self.refresh()
+
+    def refresh(self):
+        tree_clear(self.tree)
+        from .. import promotions_engine as pe
+        for r in pe.list_rules(self.conn):
+            when = " ".join(x for x in [
+                f"{(r['starts_at'] or '')[:10]}→{(r['ends_at'] or '')[:10]}" if (r["starts_at"] or r["ends_at"]) else "",
+                f"{r['time_from']}-{r['time_to']}" if r["time_from"] else "",
+                f"days {r['days_of_week']}" if r["days_of_week"] else ""] if x) or "always"
+            who = (r["min_tier"] or "").capitalize() or ("customers" if r["customer_only"] else "everyone")
+            uses = pe._uses(self.conn, r["id"])
+            limit = f"/{r['max_uses_total']}" if r["max_uses_total"] else ""
+            self.tree.insert("", "end", iid=str(r["id"]), values=(
+                r["name"], pe.KIND_LABELS.get(r["kind"], r["kind"]), when, "yes" if r["stackable"] else "no",
+                who, f"{uses}{limit}", "ON" if r["active"] else "off"))
+
+    def _selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Nothing selected", "Select a promotion first.", parent=self)
+            return None
+        return int(sel[0])
+
+    def toggle_selected(self):
+        rid = self._selected()
+        if rid is None or not self._check():
+            return
+        from .. import promotions_engine as pe
+        row = self.conn.execute("SELECT active FROM promotion_rules WHERE id=?", (rid,)).fetchone()
+        pe.set_active(self.conn, rid, not row["active"])
+        self.refresh()
+
+    def _check(self) -> bool:
+        if not self._allowed():
+            messagebox.showwarning("Not allowed", "Your role can't change promotions.", parent=self)
+            return False
+        return True
+
+    def edit_selected(self):
+        rid = self._selected()
+        if rid is not None:
+            self.open_editor(rid)
+
+    def show_results(self):
+        from .. import promotions_engine as pe
+        from datetime import timedelta
+        start = (date.today() - timedelta(days=30)).isoformat()
+        end = (date.today() + timedelta(days=1)).isoformat()
+        rows = pe.performance(self.conn, start, end)
+        lines = [f"{'Promotion':<24}{'Sales':>6}{'Discount':>12}{'Revenue':>12}", "-" * 54]
+        lines += [f"{r['name'][:23]:<24}{r['sales']:>6}{r['discount']:>12,.2f}{r['revenue']:>12,.2f}" for r in rows]
+        show_text_report(self, "Promotion results - last 30 days", "\n".join(lines))
+
+    def open_editor(self, rule_id):
+        if not self._check():
+            return
+        import json
+        from .. import promotions_engine as pe
+        r = self.conn.execute("SELECT * FROM promotion_rules WHERE id=?", (rule_id,)).fetchone() if rule_id else None
+        cfg = json.loads(r["config_json"]) if r else {}
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Promotion")
+        fit_dialog(dialog, 520, 720)
+        dialog.configure(fg_color=theme.BG_LIGHT)
+        dialog.grab_set()
+        body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=10, pady=6)
+        kinds = list(pe.KIND_LABELS.values())
+        fields: dict[str, tk.StringVar] = {}
+
+        def field(label, key, value="", hint=""):
+            ctk.CTkLabel(body, text=label, text_color=theme.TEXT_DARK, anchor="w").pack(fill="x", pady=(6, 0))
+            v = tk.StringVar(value="" if value is None else str(value))
+            ctk.CTkEntry(body, textvariable=v, placeholder_text=hint).pack(fill="x")
+            fields[key] = v
+
+        field("Name", "name", r["name"] if r else "")
+        ctk.CTkLabel(body, text="Type", text_color=theme.TEXT_DARK, anchor="w").pack(fill="x", pady=(6, 0))
+        kind_var = tk.StringVar(value=pe.KIND_LABELS[r["kind"]] if r else kinds[0])
+        ctk.CTkOptionMenu(body, values=kinds, variable=kind_var).pack(fill="x")
+        field("Products (codes, comma separated)", "products", _codes_for_ids(self.conn, cfg.get("products")),
+              "e.g. R001, S12")
+        field("Categories (comma separated)", "categories", ", ".join(cfg.get("categories") or []))
+        field("Percent off (for % / happy hour)", "percent", cfg.get("percent", ""))
+        field("LKR off each (for LKR off)", "amount_each", cfg.get("amount_each", ""))
+        field("Buy qty / Get qty (for Buy X get Y)", "buyget",
+              f"{cfg.get('buy_qty', '')}/{cfg.get('get_qty', '')}" if cfg.get("buy_qty") else "", "2/1")
+        field("'Get' products (codes; blank = same products)", "get_products",
+              _codes_for_ids(self.conn, cfg.get("get_products")))
+        field("'Get' discount % (100 = free)", "get_percent", cfg.get("get_percent", 100))
+        field("Bundle items (code x qty, comma separated)", "bundle",
+              ", ".join(f"{_codes_for_ids(self.conn, [i['product']])} x {i.get('qty', 1)}" for i in cfg.get("items", [])),
+              "R001 x 1, T01 x 2")
+        field("Bundle price (LKR)", "price", cfg.get("price", ""))
+        field("Starts (YYYY-MM-DD, blank = now)", "starts_at", (r["starts_at"] or "")[:10] if r else "")
+        field("Ends (YYYY-MM-DD, blank = no end)", "ends_at", (r["ends_at"] or "")[:10] if r else "")
+        field("Days (0=Mon ... 6=Sun, e.g. 5,6; blank = every day)", "days", r["days_of_week"] if r else "")
+        field("From time (HH:MM)", "time_from", r["time_from"] if r else "")
+        field("To time (HH:MM)", "time_to", r["time_to"] if r else "")
+        field("Priority (lower runs first)", "priority", r["priority"] if r else 100)
+        field("Max uses in total (blank = no limit)", "max_total", r["max_uses_total"] if r else "")
+        field("Max uses per customer (blank = no limit)", "max_customer", r["max_uses_per_customer"] if r else "")
+        ctk.CTkLabel(body, text="Minimum loyalty tier", text_color=theme.TEXT_DARK, anchor="w").pack(fill="x", pady=(6, 0))
+        tier_var = tk.StringVar(value=(r["min_tier"] or "none") if r else "none")
+        ctk.CTkOptionMenu(body, values=["none", "silver", "gold", "platinum"], variable=tier_var).pack(fill="x")
+        stack_var = tk.IntVar(value=r["stackable"] if r else 0)
+        cust_var = tk.IntVar(value=r["customer_only"] if r else 0)
+        active_var = tk.IntVar(value=r["active"] if r else 1)
+        ctk.CTkCheckBox(body, text="Can stack on top of other discounts", variable=stack_var).pack(anchor="w", pady=4)
+        ctk.CTkCheckBox(body, text="Named customers only", variable=cust_var).pack(anchor="w", pady=4)
+        ctk.CTkCheckBox(body, text="Switched on", variable=active_var).pack(anchor="w", pady=4)
+
+        def num(key, cast=float):
+            raw = fields[key].get().strip()
+            return cast(raw) if raw else None
+
+        def save():
+            try:
+                kind = next(k for k, lab in pe.KIND_LABELS.items() if lab == kind_var.get())
+                config = {"products": _product_ids_from_codes(self.conn, fields["products"].get()),
+                          "categories": [c.strip() for c in fields["categories"].get().split(",") if c.strip()]}
+                if kind in ("percent", "happy_hour"):
+                    config["percent"] = num("percent")
+                elif kind == "fixed_off":
+                    config["amount_each"] = num("amount_each")
+                elif kind == "buy_x_get_y":
+                    b, _, g = fields["buyget"].get().partition("/")
+                    config.update(buy_qty=int(b), get_qty=int(g), get_percent=num("get_percent") or 100,
+                                  get_products=_product_ids_from_codes(self.conn, fields["get_products"].get()))
+                elif kind == "bundle_price":
+                    items = []
+                    for part in [x for x in fields["bundle"].get().split(",") if x.strip()]:
+                        code, _, q = part.partition("x")
+                        items.append({"product": _product_ids_from_codes(self.conn, code)[0],
+                                      "qty": int(q.strip() or 1)})
+                    config = {"items": items, "price": num("price")}
+                pe.save_rule(
+                    self.conn, rule_id=rule_id, name=fields["name"].get(), kind=kind, config=config,
+                    starts_at=fields["starts_at"].get().strip() or None, ends_at=fields["ends_at"].get().strip() or None,
+                    days_of_week=fields["days"].get().strip() or None,
+                    time_from=fields["time_from"].get().strip() or None, time_to=fields["time_to"].get().strip() or None,
+                    priority=num("priority", int) or 100, stackable=bool(stack_var.get()),
+                    customer_only=bool(cust_var.get()),
+                    min_tier=None if tier_var.get() == "none" else tier_var.get(),
+                    max_uses_total=num("max_total", int), max_uses_per_customer=num("max_customer", int),
+                    active=bool(active_var.get()), created_by=self.app.current_staff_id)
+            except (ValueError, TypeError) as e:
+                messagebox.showerror("Can't save", str(e) or "Check the numbers.", parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+
+        styled_button(dialog, "Save Promotion", save, kind="success").pack(pady=10)
+
+
+class LoyaltyScreen(BaseScreen):
+    """Points, tiers, birthdays and vouchers in one place."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("⭐ Loyalty & Vouchers", subtitle="Points, Silver/Gold/Platinum tiers, birthday rewards, vouchers")
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=12)
+        styled_button(top, "Tier Settings", self.edit_tiers, kind="secondary").pack(side="left")
+        styled_button(top, "Recalculate Tiers", self.recalc, kind="secondary").pack(side="left", padx=6)
+        styled_button(top, "Customer Points History", self.history, kind="secondary").pack(side="left")
+        styled_button(top, "Points → Voucher", self.points_to_voucher, kind="secondary").pack(side="left", padx=6)
+        styled_button(top, "Voucher → Points", self.voucher_to_points, kind="secondary").pack(side="left")
+        styled_button(top, "Print Selected Voucher", self.print_voucher, kind="secondary").pack(side="left", padx=6)
+        self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
+        self.summary.pack(anchor="w", padx=12, pady=(8, 0))
+        tree_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tree_frame.pack(fill="both", expand=True, padx=12, pady=8)
+        self.tree = make_treeview(tree_frame, ["Code", "Customer", "Original", "Balance", "Expires", "Status"],
+                                  {"Code": 170, "Customer": 180, "Original": 90, "Balance": 90, "Expires": 100,
+                                   "Status": 90})
+        self.tree.master_frame.pack(fill="both", expand=True)
+
+    def _allowed(self) -> bool:
+        ok = self.app.logged_in and permissions_module.can(self.conn, self.app.current_staff_id, "customer.loyalty")
+        if not ok:
+            messagebox.showwarning("Not allowed", "Your role can't change loyalty settings.", parent=self)
+        return ok
+
+    def on_show(self):
+        self.refresh()
+
+    def refresh(self):
+        tree_clear(self.tree)
+        cfg = loyalty_module.settings(self.conn)
+        counts = {t["name"]: 0 for t in loyalty_module.tiers(self.conn)}
+        for row in self.conn.execute("SELECT tier, COUNT(*) n FROM customers WHERE tier IS NOT NULL GROUP BY tier"):
+            counts[row["tier"]] = row["n"]
+        self.summary.configure(text=(
+            f"Loyalty is {'ON' if cfg['loyalty_enabled'] else 'OFF (Customers → Loyalty Settings)'}   ·   "
+            + "   ".join(f"{k.capitalize()}: {v}" for k, v in counts.items())
+            + f"   ·   Voucher money still owed: LKR {loyalty_module.voucher_liability(self.conn):,.2f}"))
+        for v in loyalty_module.list_vouchers(self.conn):
+            status = "cancelled" if v["voided_at"] else ("used up" if not v["active"] else "live")
+            self.tree.insert("", "end", iid=str(v["id"]), values=(
+                v["code"], v["customer_name"] or "-", f"{v['original_amount']:,.2f}", f"{v['balance']:,.2f}",
+                (v["expires_at"] or "")[:10], status))
+
+    def _customer(self):
+        phone = simpledialog.askstring("Customer", "Customer phone number:", parent=self)
+        if not phone:
+            return None
+        row = self.conn.execute("SELECT * FROM customers WHERE phone=?", (phone.strip(),)).fetchone()
+        if row is None:
+            messagebox.showwarning("Not found", "No customer with that phone number.", parent=self)
+        return row
+
+    def edit_tiers(self):
+        if not self._allowed():
+            return
+        for t in loyalty_module.tiers(self.conn):
+            raw = simpledialog.askstring(
+                f"{t['name'].capitalize()} tier",
+                "12-month spend (LKR), points multiplier, birthday points - comma separated:",
+                initialvalue=f"{t['min_spend_12m']:.0f}, {t['points_multiplier']:g}, {t['birthday_points']}",
+                parent=self)
+            if raw is None:
+                return
+            try:
+                spend, mult, bday = [x.strip() for x in raw.split(",")]
+                loyalty_module.save_tier(self.conn, t["name"], min_spend_12m=float(spend),
+                                         points_multiplier=float(mult), birthday_points=int(bday))
+            except ValueError as e:
+                messagebox.showerror("Not saved", str(e) or "Enter three numbers.", parent=self)
+                return
+        self.recalc()
+
+    def recalc(self):
+        changed = loyalty_module.refresh_tiers(self.conn)
+        messagebox.showinfo("Tiers", f"{len(changed)} customer(s) changed tier.", parent=self)
+        self.refresh()
+
+    def history(self):
+        c = self._customer()
+        if c is None:
+            return
+        lines = [f"{c['name']}  ·  tier: {(c['tier'] or '-').capitalize()}  ·  balance: "
+                 f"{loyalty_module.balance(self.conn, c['id']):,} points", "-" * 60]
+        for h in loyalty_module.history(self.conn, c["id"]):
+            lines.append(f"{h['created_at'][:16]}  {h['entry_type']:<8}{h['points']:>8,}  "
+                         f"{(h['invoice_no'] or '')}  {h['reason'] or ''}")
+        show_text_report(self, "Points history", "\n".join(lines))
+
+    def points_to_voucher(self):
+        if not self._allowed():
+            return
+        c = self._customer()
+        if c is None:
+            return
+        pts = simpledialog.askinteger("Points", f"How many points? (has {loyalty_module.balance(self.conn, c['id']):,})",
+                                      parent=self, minvalue=1)
+        if not pts:
+            return
+        try:
+            v = loyalty_module.points_to_voucher(self.conn, c["id"], pts)
+        except ValueError as e:
+            messagebox.showerror("Not done", str(e), parent=self)
+            return
+        messagebox.showinfo("Voucher", f"Voucher {v['code']} for LKR {v['original_amount']:,.2f}", parent=self)
+        self.refresh()
+
+    def voucher_to_points(self):
+        if not self._allowed():
+            return
+        code = simpledialog.askstring("Voucher", "Voucher code:", parent=self)
+        c = self._customer() if code else None
+        if c is None:
+            return
+        try:
+            pts = loyalty_module.voucher_to_points(self.conn, code, c["id"])
+        except ValueError as e:
+            messagebox.showerror("Not done", str(e), parent=self)
+            return
+        messagebox.showinfo("Points", f"{pts:,} points added to {c['name']}.", parent=self)
+        self.refresh()
+
+    def print_voucher(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Nothing selected", "Select a voucher first.", parent=self)
+            return
+        v = self.conn.execute("SELECT * FROM vouchers WHERE id=?", (int(sel[0]),)).fetchone()
+        from .. import vouchers_print
+        if printing_module.is_configured():
+            try:
+                vouchers_print.print_voucher(v)
+                return
+            except Exception as e:
+                messagebox.showwarning("Not printed", str(e), parent=self)
+        show_text_report(self, "Voucher", vouchers_print.voucher_text(v))

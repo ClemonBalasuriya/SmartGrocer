@@ -78,7 +78,8 @@ from . import netclient
 # would make every refresh slow on a shop with a year of real data and
 # isn't needed for the till to keep functioning through an outage.
 _REFERENCE_TABLES = ["products", "staff", "customers", "offers", "suppliers", "shop_settings", "stock_batches",
-                     "tax_rates", "product_barcodes", "loyalty_ledger"]
+                     "tax_rates", "product_barcodes", "loyalty_ledger",
+                     "promotion_rules", "loyalty_tiers", "customer_prices", "role_permissions"]
 
 # Outbox rows. kind='sale' rows carry a whole sale as a JSON command and are
 # replayed through pos.create_invoice on the Main Till (core-hardening, Dec
@@ -423,8 +424,13 @@ class OfflineConnection:
         result = pos.create_invoice(
             remote,
             staff_id=payload["staff_id"],
-            cart=[pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0))
+            cart=[pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0),
+                               unit_price=c.get("unit_price"), override_reason=c.get("override_reason") or "")
                   for c in payload["cart"]],
+            bill_discount=payload.get("bill_discount") or 0.0,
+            discount_reason=payload.get("discount_reason") or "",
+            price_approved=True,           # rules were checked (or approved) at the till
+            apply_promotions=bool(payload.get("apply_promotions")),
             price_tier=payload["price_tier"],
             payment_type=payload["payment_type"],
             customer_name=payload.get("customer_name") or "Walk-in",
