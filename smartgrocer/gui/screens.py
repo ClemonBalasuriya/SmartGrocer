@@ -16,6 +16,7 @@ import customtkinter as ctk
 
 from .. import association, forecasting, loyalty as loyalty_module, offers as offers_module, pos, promotions, reports
 from .. import cash_drawer as cash_drawer_module
+from .. import catalog_ext, customers_ext, purchase_orders
 from .. import customers as customers_module
 from .. import receipts as receipts_module
 from .. import suppliers as suppliers_module
@@ -2163,6 +2164,10 @@ class POSScreen(BaseScreen):
             self.customer_var.set("Walk-in")
             return
 
+        row = customers_ext.find_by_member_code(self.conn, phone)   # 3.0: member card QR / number
+        if row is not None:
+            self.customer_var.set(row["name"])
+            return
         row = customers_module.find_customer_by_phone(self.conn, phone)
         if row is None:
             self.customer_found_label.configure(text="Not found", text_color=theme.DANGER_RED)
@@ -2254,7 +2259,7 @@ class POSScreen(BaseScreen):
         somewhere other than the cart if a different box has the cursor."""
         conn = db_module.get_conn(self.app.db_path)
         try:
-            product = pos.get_product_by_code(conn, code)
+            product, _qty = catalog_ext.lookup_scan(conn, code)
         finally:
             conn.close()
         self.after(0, lambda: self._route_scanned_code(code))
@@ -2596,7 +2601,10 @@ class POSScreen(BaseScreen):
         qty = self._cart_add_qty()
         if qty is None:
             return
-        product = pos.get_product_by_code(self.conn, code)
+        # 3.0: also understands pack barcodes (a case adds 12) and scale labels (weight inside).
+        product, per_scan = catalog_ext.lookup_scan(self.conn, code)
+        if product is not None and per_scan != 1.0:
+            qty = round(qty * per_scan, 3)
         if product is None:
             # A quiet inline line, not a popup - see cart_add_status_label's
             # own comment above for why a blocking dialog here would stall
@@ -3454,6 +3462,18 @@ class InventoryScreen(BaseScreen):
         styled_button(btn_row2, "Extra Barcodes", self._open_barcodes_for_selected,
                       kind="secondary").pack(side="left", padx=8)
 
+        btn_row3 = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row3.pack(fill="x", padx=12, pady=(6, 0))
+        for label, cmd in (("Bulk Price Update", lambda: open_bulk_price_dialog(self)),
+                           ("Price History", self._show_price_history),
+                           ("Pack Units / Case Barcodes", self._open_units_for_selected),
+                           ("Stock Levels & Min Price", self._open_levels_for_selected),
+                           ("Brand / Sub-category", self._open_brand_for_selected),
+                           ("Import Excel / CSV", lambda: open_import_dialog(self)),
+                           ("Adjustment Requests", lambda: open_adjustment_requests(self)),
+                           ("Turnover & Ageing", lambda: open_turnover_report(self))):
+            styled_button(btn_row3, label, cmd, kind="secondary").pack(side="left", padx=(0, 6))
+
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
         self.tree = make_treeview(
@@ -3601,6 +3621,67 @@ class InventoryScreen(BaseScreen):
             messagebox.showwarning("No item selected", "Select an item in the list first.")
             return None
         return int(sel[0])
+
+    def _show_price_history(self):
+        pid = self._selected_product_id_or_warn()
+        if pid is None:
+            return
+        p = self.conn.execute("SELECT name_en FROM products WHERE id=?", (pid,)).fetchone()
+        rows = catalog_ext.price_history(self.conn, pid)
+        lines = [p["name_en"], "-" * 60] + [
+            f"{r['changed_at'][:16]}  {r['field']:<16}{(r['old_value'] or 0):>10,.2f} -> {(r['new_value'] or 0):>10,.2f}"
+            f"  {r['reason'] or ''}" for r in rows] or ["No price changes yet."]
+        show_text_report(self, "Price history", "\n".join(lines))
+
+    def _open_units_for_selected(self):
+        pid = self._selected_product_id_or_warn()
+        if pid is None or not self._is_admin():
+            return
+        units = catalog_ext.list_units(self.conn, pid)
+        current = "\n".join(f"  {u['unit_name']}: {u['factor']:g} each, barcode {u['barcode'] or '-'}" for u in units)
+        raw = simpledialog.askstring(
+            "Pack units", (f"Current packs:\n{current}\n\n" if units else "") +
+            "Add a pack as: name, how many items, barcode\n(e.g. case, 12, 4791234567890)", parent=self)
+        if not raw:
+            return
+        try:
+            name, factor, *barcode = [x.strip() for x in raw.split(",")]
+            catalog_ext.add_unit(self.conn, pid, name, float(factor), barcode[0] if barcode else None)
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e) or "Use: name, number, barcode", parent=self)
+
+    def _open_levels_for_selected(self):
+        pid = self._selected_product_id_or_warn()
+        if pid is None or not self._is_admin():
+            return
+        p = self.conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        raw = simpledialog.askstring(
+            "Stock levels", "Reorder level, maximum stock, minimum selling price (comma separated):",
+            initialvalue=f"{p['reorder_level']}, {p['max_stock']:g}, {p['min_price']:g}", parent=self)
+        if not raw:
+            return
+        try:
+            r, mx, mn = [float(x) for x in raw.split(",")]
+            catalog_ext.set_stock_levels(self.conn, pid, reorder_level=int(r), max_stock=mx, min_price=mn)
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e) or "Enter three numbers.", parent=self)
+            return
+        self.refresh()
+
+    def _open_brand_for_selected(self):
+        pid = self._selected_product_id_or_warn()
+        if pid is None or not self._is_admin():
+            return
+        raw = simpledialog.askstring("Brand / sub-category", "Brand, sub-category (either may be blank):",
+                                     parent=self)
+        if raw is None:
+            return
+        brand, _, sub = raw.partition(",")
+        try:
+            catalog_ext.set_brand(self.conn, pid, brand.strip() or None)
+            catalog_ext.set_subcategory(self.conn, pid, sub.strip() or None)
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e), parent=self)
 
     def _open_write_off_for_selected(self):
         if not self.app.logged_in:
@@ -5168,11 +5249,19 @@ class CustomersScreen(BaseScreen):
             top, "Void Voucher", self.open_void_voucher_dialog, kind="secondary")
         self.void_voucher_btn.pack(side="left", padx=8)
 
+        row2 = ctk.CTkFrame(self, fg_color="transparent")
+        row2.pack(fill="x", padx=12, pady=(6, 0))
+        styled_button(row2, "Edit Details (birthday, category, consent)", self.open_details_dialog,
+                      kind="secondary").pack(side="left")
+        styled_button(row2, "Special Prices", self.open_special_prices_dialog, kind="secondary").pack(side="left", padx=8)
+        styled_button(row2, "Member Card", self.print_member_card, kind="secondary").pack(side="left")
+        styled_button(row2, "Customer Summary", self.show_summary, kind="secondary").pack(side="left", padx=8)
+
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
         self.tree = make_treeview(
-            tree_frame, ["Name", "Phone", "Credit Limit", "Balance Owed", "Available Credit"],
-            {"Name": 200, "Phone": 120, "Credit Limit": 100,
+            tree_frame, ["Name", "Phone", "Tier", "Points", "Credit Limit", "Balance Owed", "Available Credit"],
+            {"Name": 200, "Phone": 120, "Tier": 80, "Points": 80, "Credit Limit": 100,
              "Balance Owed": 100, "Available Credit": 120},
         )
         self.tree.master_frame.pack(fill="both", expand=True)
@@ -5216,10 +5305,132 @@ class CustomersScreen(BaseScreen):
             tag = "overdue" if c["credit_limit"] > 0 and c["credit_balance"] >= c["credit_limit"] else None
             tree_insert(
                 self.tree,
-                (c["name"], c["phone"] or "", f"{c['credit_limit']:,.2f}",
+                (c["name"], c["phone"] or "", (c["tier"] or "").capitalize() if "tier" in c.keys() else "",
+                 f"{loyalty_module.balance(self.conn, c['id']):,}", f"{c['credit_limit']:,.2f}",
                  f"{c['credit_balance']:,.2f}", f"{available:,.2f}"),
                 tag=tag, iid=str(c["id"]),
             )
+
+    def _need_customer(self):
+        cid = self._selected_customer_id()
+        if cid is None:
+            messagebox.showwarning("No customer selected", "Select a customer in the list first.", parent=self)
+        return cid
+
+    def open_details_dialog(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        c = self.conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(f"Details - {c['name']}")
+        fit_dialog(dialog, 400, 400)
+        dialog.configure(fg_color=theme.BG_LIGHT)
+        dialog.grab_set()
+        ctk.CTkLabel(dialog, text="Category", text_color=theme.TEXT_DARK).pack(pady=(14, 0))
+        cat_var = tk.StringVar(value=c["category"] or "Retail")
+        ctk.CTkOptionMenu(dialog, values=list(customers_ext.CATEGORIES), variable=cat_var, width=260).pack()
+        ctk.CTkLabel(dialog, text="Birthday (YYYY-MM-DD or MM-DD)", text_color=theme.TEXT_DARK).pack(pady=(10, 0))
+        bday_var = tk.StringVar(value=c["birthday"] or "")
+        ctk.CTkEntry(dialog, textvariable=bday_var, width=260).pack()
+        ctk.CTkLabel(dialog, text="Email", text_color=theme.TEXT_DARK).pack(pady=(10, 0))
+        email_var = tk.StringVar(value=c["email"] or "")
+        ctk.CTkEntry(dialog, textvariable=email_var, width=260).pack()
+        consent_var = tk.IntVar(value=c["marketing_consent"] or 0)
+        ctk.CTkCheckBox(dialog, text="Agrees to receive offers by SMS / email", variable=consent_var).pack(pady=12)
+
+        def save():
+            try:
+                customers_ext.update_details(self.conn, cid, category=cat_var.get(), birthday=bday_var.get(),
+                                             email=email_var.get(), marketing_consent=bool(consent_var.get()))
+            except ValueError as e:
+                messagebox.showerror("Not saved", str(e), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+
+        styled_button(dialog, "Save", save, kind="success").pack(pady=6)
+
+    def open_special_prices_dialog(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        if not self._is_admin():
+            messagebox.showwarning("Permission required", "Special prices need Admin / Manager access.", parent=self)
+            return
+        c = self.conn.execute("SELECT name FROM customers WHERE id=?", (cid,)).fetchone()
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(f"Special prices - {c['name']}")
+        fit_dialog(dialog, 520, 520)
+        dialog.configure(fg_color=theme.BG_LIGHT)
+        dialog.grab_set()
+        tree = make_treeview(dialog, ["Code", "Item", "Normal", "Special"],
+                             {"Code": 90, "Item": 200, "Normal": 80, "Special": 80}, rows=12)
+        tree.master_frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+        def load():
+            tree_clear(tree)
+            for r in customers_ext.special_prices(self.conn, cid):
+                tree.insert("", "end", iid=str(r["product_id"]), values=(
+                    r["code"], r["name_en"], f"{r['cash_price']:,.2f}", f"{r['price']:,.2f}"))
+
+        row = ctk.CTkFrame(dialog, fg_color="transparent")
+        row.pack(pady=6)
+        code_var, price_var = tk.StringVar(), tk.StringVar()
+        ctk.CTkEntry(row, textvariable=code_var, width=120, placeholder_text="item code").pack(side="left")
+        ctk.CTkEntry(row, textvariable=price_var, width=90, placeholder_text="price").pack(side="left", padx=6)
+
+        def add():
+            p = pos.get_product_by_code(self.conn, code_var.get().strip())
+            try:
+                if p is None:
+                    raise ValueError("No product with that code.")
+                customers_ext.set_special_price(self.conn, cid, p["id"], float(price_var.get()))
+            except ValueError as e:
+                messagebox.showerror("Not saved", str(e), parent=dialog)
+                return
+            code_var.set("")
+            price_var.set("")
+            load()
+
+        def remove():
+            sel = tree.selection()
+            if sel:
+                customers_ext.set_special_price(self.conn, cid, int(sel[0]), None)
+                load()
+
+        styled_button(row, "Add / Change", add, kind="primary").pack(side="left")
+        styled_button(row, "Remove Selected", remove, kind="danger").pack(side="left", padx=6)
+        load()
+
+    def print_member_card(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        text = customers_ext.member_card_text(self.conn, cid)
+        code = customers_ext.ensure_member_code(self.conn, cid)
+        if printing_module.is_configured():
+            try:
+                from .. import vouchers_print
+                printing_module.send(printing_module.receipt_bytes(text, cut=False) + vouchers_print.qr_bytes(code)
+                                     + printing_module.receipt_bytes("\n", cut=True), printing_module.load_config())
+                return
+            except Exception as e:
+                messagebox.showwarning("Not printed", str(e), parent=self)
+        show_text_report(self, "Member card", text)
+
+    def show_summary(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        c = self.conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+        sm = customers_ext.customer_summary(self.conn, cid)
+        lines = [c["name"], "-" * 40, f"Visits          : {sm['visits']}",
+                 f"Lifetime spend  : LKR {sm['lifetime_spend']:,.2f}", f"Last 12 months  : LKR {sm['spend_12m']:,.2f}",
+                 f"Last visit      : {(sm['last_visit'] or '-')[:16]}", f"Tier            : {(sm['tier'] or '-').capitalize()}",
+                 f"Points          : {sm['points']:,}", f"Member code     : {c['member_code'] or '(none yet)'}",
+                 f"Offers by SMS   : {'yes' if c['marketing_consent'] else 'no'}"]
+        show_text_report(self, "Customer summary", "\n".join(lines))
 
     def _selected_customer_id(self):
         sel = self.tree.selection()
@@ -7041,8 +7252,11 @@ def open_write_off_dialog(screen, product_id: int) -> None:
                 msg = f"Written off {qty:g}. Value lost at cost: LKR {lost:,.2f}"
             else:
                 change = qty if kind_var.get() == kinds[1] else -qty
-                inventory_module.adjust_stock(conn, product_id, change, reason=note_var.get(), staff_id=staff_id)
-                msg = f"Stock corrected by {change:+g}."
+                try:  # 3.0: corrections worth more than the shop's limit wait for approval
+                    catalog_ext.request_adjustment(conn, product_id, change, reason=note_var.get(), staff_id=staff_id)
+                    msg = f"Stock corrected by {change:+g}."
+                except catalog_ext.AdjustmentPending as pending:
+                    msg = str(pending)
         except ValueError as e:
             messagebox.showerror("Can't save", str(e), parent=dialog)
             return
@@ -8006,3 +8220,267 @@ class LoyaltyScreen(BaseScreen):
             except Exception as e:
                 messagebox.showwarning("Not printed", str(e), parent=self)
         show_text_report(self, "Voucher", vouchers_print.voucher_text(v))
+
+
+
+# ---------------------------------------------------------------------------
+# 3.0 inventory dialogs
+# ---------------------------------------------------------------------------
+
+def open_bulk_price_dialog(screen) -> None:
+    staff_id = _logged_in_staff(screen)
+    if staff_id is None:
+        return
+    conn = screen.conn
+    if not permissions_module.can(conn, staff_id, "product.edit"):
+        messagebox.showwarning("Not allowed", "Your role can't change prices.", parent=screen)
+        return
+    cats = sorted(catalog_ext.category_tree(conn))
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Bulk Price Update")
+    fit_dialog(dialog, 560, 640)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    form = ctk.CTkFrame(dialog, fg_color="transparent")
+    form.pack(fill="x", padx=12, pady=10)
+    cat_var = tk.StringVar(value=cats[0] if cats else "")
+    field_var = tk.StringVar(value="cash_price")
+    mode_var = tk.StringVar(value="percent")
+    value_var, round_var, reason_var = tk.StringVar(value="5"), tk.StringVar(value="0"), tk.StringVar()
+    ctk.CTkOptionMenu(form, values=cats or ["-"], variable=cat_var, width=180).grid(row=0, column=0, padx=4, pady=4)
+    ctk.CTkOptionMenu(form, values=list(catalog_ext.PRICE_FIELDS), variable=field_var, width=150).grid(row=0, column=1)
+    ctk.CTkOptionMenu(form, values=["percent", "amount", "set"], variable=mode_var, width=110).grid(row=0, column=2, padx=4)
+    ctk.CTkEntry(form, textvariable=value_var, width=80, placeholder_text="value").grid(row=1, column=0, sticky="w", padx=4)
+    ctk.CTkEntry(form, textvariable=round_var, width=120, placeholder_text="round to (e.g. 5)").grid(row=1, column=1)
+    ctk.CTkEntry(form, textvariable=reason_var, width=200, placeholder_text="reason").grid(row=1, column=2, padx=4)
+    tree = make_treeview(dialog, ["Code", "Item", "Now", "New"], {"Code": 90, "Item": 220, "Now": 80, "New": 80}, rows=14)
+    tree.master_frame.pack(fill="both", expand=True, padx=12)
+    state = {"plan": []}
+
+    def preview():
+        try:
+            state["plan"] = catalog_ext.bulk_price_plan(conn, field=field_var.get(), mode=mode_var.get(),
+                                                        value=float(value_var.get()), category=cat_var.get(),
+                                                        round_to=float(round_var.get() or 0))
+        except ValueError as e:
+            messagebox.showerror("Check", str(e), parent=dialog)
+            return
+        tree_clear(tree)
+        for p in state["plan"]:
+            tree.insert("", "end", values=(p["code"], p["name"], f"{p['old']:,.2f}", f"{p['new']:,.2f}"))
+
+    def apply():
+        if not state["plan"]:
+            messagebox.showwarning("Preview first", "Press Preview to see the changes first.", parent=dialog)
+            return
+        if not messagebox.askyesno("Apply", f"Change {len(state['plan'])} prices?", parent=dialog):
+            return
+        try:
+            n = catalog_ext.apply_bulk_price(conn, state["plan"], field=field_var.get(), reason=reason_var.get(),
+                                             staff_id=staff_id)
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e), parent=dialog)
+            return
+        messagebox.showinfo("Done", f"{n} prices changed.", parent=dialog)
+        dialog.destroy()
+        screen.refresh()
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Preview", preview, kind="secondary").pack(side="left", padx=6)
+    styled_button(row, "Apply", apply, kind="success").pack(side="left", padx=6)
+
+
+def open_import_dialog(screen) -> None:
+    staff_id = _logged_in_staff(screen)
+    if staff_id is None:
+        return
+    conn = screen.conn
+    if not permissions_module.can(conn, staff_id, "product.edit"):
+        messagebox.showwarning("Not allowed", "Your role can't import products.", parent=screen)
+        return
+    path = filedialog.askopenfilename(parent=screen, title="Product list",
+                                      filetypes=[("Excel or CSV", "*.xlsx *.csv"), ("All files", "*.*")])
+    if not path:
+        return
+    try:
+        rows = catalog_ext.read_product_sheet(path)
+        res = catalog_ext.import_products(conn, rows, dry_run=True)
+    except Exception as e:
+        messagebox.showerror("Can't read the file", str(e), parent=screen)
+        return
+    msg = f"New items: {res['add']}\nItems to update: {res['update']}\nProblems: {len(res['errors'])}"
+    if res["errors"]:
+        show_text_report(screen, "Import problems", "\n".join(res["errors"]))
+        messagebox.showwarning("Fix the file first", msg + "\n\nNothing was imported.", parent=screen)
+        return
+    if messagebox.askyesno("Import", msg + "\n\nImport now?", parent=screen):
+        catalog_ext.import_products(conn, rows, dry_run=False)
+        messagebox.showinfo("Imported", "Done. New items start with zero stock - receive a delivery to add stock.",
+                            parent=screen)
+        screen.refresh()
+
+
+def open_adjustment_requests(screen) -> None:
+    staff_id = _logged_in_staff(screen)
+    if staff_id is None:
+        return
+    conn = screen.conn
+    rows = catalog_ext.pending_adjustments(conn)
+    if not rows:
+        messagebox.showinfo("Nothing waiting", "No stock adjustments are waiting for approval.", parent=screen)
+        return
+    for r in rows:
+        ans = messagebox.askyesnocancel(
+            "Approve adjustment?",
+            f"{r['name_en']}: {r['qty_change']:+g}  (LKR {r['value']:,.2f})\nReason: {r['reason']}\n"
+            f"Asked by {r['requested_by_name']} at {r['requested_at'][:16]}\n\nYes = approve, No = reject",
+            parent=screen)
+        if ans is None:
+            break
+        try:
+            catalog_ext.decide_adjustment(conn, r["id"], approve=ans, staff_id=staff_id)
+        except ValueError as e:
+            messagebox.showerror("Not done", str(e), parent=screen)
+            break
+    screen.refresh()
+
+
+def open_turnover_report(screen) -> None:
+    turn = catalog_ext.inventory_turnover(screen.conn, 90)
+    age = catalog_ext.stock_ageing(screen.conn)
+    lines = ["STOCK AGEING (value at cost)"] + [f"  {k:<10} days  LKR {v:>12,.2f}" for k, v in age.items() if k != "rows"]
+    lines += ["", "TURNOVER - last 90 days (slowest first)", f"{'Item':<28}{'Stock':>8}{'Sold':>8}{'Turns':>7}{'Days':>7}"]
+    for r in sorted(turn, key=lambda x: (x["turns"] or 0))[:60]:
+        lines.append(f"{r['name'][:27]:<28}{r['stock']:>8g}{r['sold']:>8g}{(r['turns'] or 0):>7.1f}"
+                     f"{(r['days_cover'] or 0):>7.0f}")
+    show_text_report(screen, "Turnover & ageing", "\n".join(lines))
+
+
+class PurchaseOrdersScreen(BaseScreen):
+    """Order from suppliers, approve, and receive in one or more deliveries."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, app)
+        self.header("🧾 Purchase Orders", subtitle="Order → approve → receive (in parts if needed) → stock and payables update")
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=12)
+        for label, cmd, kind in (("New from Reorder List", self.new_from_reorder, "primary"),
+                                 ("New Order", self.new_manual, "secondary"),
+                                 ("Approve", self.approve, "secondary"),
+                                 ("Receive Delivery", self.receive, "success"),
+                                 ("Print / View", self.view, "secondary"),
+                                 ("Cancel Order", self.cancel, "danger")):
+            styled_button(top, label, cmd, kind=kind).pack(side="left", padx=(0, 6))
+        tree_frame = ctk.CTkFrame(self, fg_color="transparent")
+        tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
+        self.tree = make_treeview(tree_frame, ["PO No", "Supplier", "Date", "Total", "Status"],
+                                  {"PO No": 110, "Supplier": 220, "Date": 110, "Total": 110, "Status": 100})
+        self.tree.master_frame.pack(fill="both", expand=True)
+
+    def on_show(self):
+        self.refresh()
+
+    def refresh(self):
+        tree_clear(self.tree)
+        for po in purchase_orders.list_pos(self.conn):
+            self.tree.insert("", "end", iid=str(po["id"]), values=(
+                po["po_no"], po["supplier_name"], po["created_at"][:10], f"{po['total']:,.2f}", po["status"]))
+
+    def _staff(self):
+        return _logged_in_staff(self)
+
+    def _selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showwarning("Nothing selected", "Select an order first.", parent=self)
+            return None
+        return int(sel[0])
+
+    def _pick_supplier(self):
+        rows = self.conn.execute("SELECT id, name FROM suppliers ORDER BY name").fetchall()
+        if not rows:
+            messagebox.showwarning("No suppliers", "Add a supplier on the Suppliers screen first.", parent=self)
+            return None
+        name = simpledialog.askstring("Supplier", "Supplier name (as on the Suppliers screen):\n"
+                                      + ", ".join(r["name"] for r in rows[:15]), parent=self)
+        match = next((r["id"] for r in rows if name and r["name"].lower() == name.strip().lower()), None)
+        if name and match is None:
+            messagebox.showwarning("Not found", "No supplier with that name.", parent=self)
+        return match
+
+    def _run(self, fn):
+        try:
+            fn()
+        except ValueError as e:
+            messagebox.showerror("Not done", str(e), parent=self)
+        self.refresh()
+
+    def new_from_reorder(self):
+        staff_id = self._staff()
+        sup = self._pick_supplier() if staff_id else None
+        if sup:
+            self._run(lambda: purchase_orders.po_from_suggestions(self.conn, sup, staff_id))
+
+    def new_manual(self):
+        staff_id = self._staff()
+        sup = self._pick_supplier() if staff_id else None
+        if not sup:
+            return
+        raw = simpledialog.askstring("Items", "Items as: code x qty x cost, separated by ';'\n"
+                                     "e.g. R001 x 20 x 210; T01 x 10 x 380", parent=self)
+        if not raw:
+            return
+
+        def make():
+            items = []
+            for part in [x for x in raw.split(";") if x.strip()]:
+                code, qty, cost = [x.strip() for x in part.split("x")]
+                p = pos.get_product_by_code(self.conn, code)
+                if p is None:
+                    raise ValueError(f"No product with code {code}.")
+                items.append({"product_id": p["id"], "qty": float(qty), "unit_cost": float(cost)})
+            purchase_orders.create_po(self.conn, supplier_id=sup, items=items, created_by=staff_id)
+        self._run(make)
+
+    def approve(self):
+        staff_id, po = self._staff(), self._selected()
+        if staff_id and po:
+            self._run(lambda: purchase_orders.approve_po(self.conn, po, staff_id))
+
+    def cancel(self):
+        staff_id, po = self._staff(), self._selected()
+        if staff_id and po:
+            reason = simpledialog.askstring("Cancel", "Reason:", parent=self) or ""
+            self._run(lambda: purchase_orders.cancel_po(self.conn, po, staff_id, reason))
+
+    def view(self):
+        po = self._selected()
+        if po:
+            show_text_report(self, "Purchase order", purchase_orders.po_text(self.conn, po))
+
+    def receive(self):
+        staff_id, po = self._staff(), self._selected()
+        if not (staff_id and po):
+            return
+        items = [i for i in purchase_orders.po_items(self.conn, po) if i["outstanding"] > 0]
+        if not items:
+            messagebox.showinfo("Nothing outstanding", "Everything on this order has arrived.", parent=self)
+            return
+        inv = simpledialog.askstring("Supplier invoice", "Supplier invoice number (blank if none):", parent=self)
+        if inv is None:
+            return
+        lines = []
+        for it in items:
+            raw = simpledialog.askstring(
+                "Received", f"{it['name_en']}: still to come {it['outstanding']:g}.\n"
+                "Quantity that arrived, optional expiry (YYYY-MM-DD) - e.g. '12, 2027-03-01':",
+                initialvalue=f"{it['outstanding']:g}", parent=self)
+            if raw is None:
+                return
+            qty, _, exp = raw.partition(",")
+            if qty.strip() and float(qty) > 0:
+                lines.append({"product_id": it["product_id"], "qty": float(qty), "expiry_date": exp.strip() or None})
+        pay = "credit" if messagebox.askyesno("Payment", "Not paid yet (on credit)?\nNo = paid in cash now", parent=self) else "cash"
+        self._run(lambda: purchase_orders.receive_against_po(self.conn, po, lines, staff_id=staff_id,
+                                                             payment_method=pay, supplier_invoice_no=inv))

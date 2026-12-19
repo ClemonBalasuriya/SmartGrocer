@@ -246,6 +246,14 @@ def apply(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     for sql in INDEXES:
         conn.execute(sql)
+    for f in ("cost_price", "cash_price", "credit_price", "wholesale_price"):
+        conn.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS trg_price_history_{f} AFTER UPDATE OF {f} ON products
+                WHEN OLD.{f} IS NOT NEW.{f}
+                BEGIN
+                    INSERT INTO price_history (product_id, field, old_value, new_value, changed_at)
+                    VALUES (NEW.id, '{f}', OLD.{f}, NEW.{f}, strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'));
+                END""")
     if _table_exists(conn, "purchases"):
         _unique_supplier_invoice(conn)
     if conn.execute("SELECT COUNT(*) FROM loyalty_tiers").fetchone()[0] == 0:

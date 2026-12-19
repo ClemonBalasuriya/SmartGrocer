@@ -427,6 +427,7 @@ def receive_stock(
     cheque_number: str = "",
     cheque_date: str | None = None,
     reason: str = "receive",
+    commit: bool = True,
 ) -> int:
     """Add stock for a product that ALREADY exists in the catalog (a
     restock / GRN) - as opposed to add_product, which creates the catalog
@@ -474,9 +475,10 @@ def receive_stock(
     if supplier_id is not None and payment_method != "cash":
         suppliers_module.record_purchase_payment(
             conn, supplier_id=supplier_id, batch_id=batch_id, amount=qty * cost_price,
-            method=payment_method, cheque_number=cheque_number, cheque_date=cheque_date,
+            method=payment_method, cheque_number=cheque_number, cheque_date=cheque_date, commit=commit,
         )
-    conn.commit()
+    if commit:
+        conn.commit()
     return batch_id
 
 

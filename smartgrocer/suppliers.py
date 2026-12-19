@@ -78,6 +78,7 @@ def record_purchase_payment(
     method: str = "cash",
     cheque_number: str = "",
     cheque_date: str | None = None,
+    commit: bool = True,
 ) -> int | None:
     """Called by pos.receive_stock right when stock comes in, based on how
     that particular delivery was paid for:
@@ -107,13 +108,15 @@ def record_purchase_payment(
             (supplier_id, batch_id, amount, "cheque", (cheque_number or "").strip() or None,
              cheque_date, "pending", datetime.now().isoformat(timespec="seconds")),
         )
-        conn.commit()
+        if commit:
+            conn.commit()
         return cur.lastrowid
     if method == "credit":
         conn.execute(
             "UPDATE suppliers SET payable_balance = payable_balance + ? WHERE id=?", (amount, supplier_id)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
         return None
     return None  # cash - already settled, nothing owed
 

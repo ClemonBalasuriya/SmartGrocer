@@ -63,14 +63,22 @@ def _next_grn_no(conn) -> str:
 
 def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_method: str = "cash",
                      supplier_invoice_no: str = "", staff_id: int | None = None, cheque_number: str = "",
-                     cheque_date: str | None = None, note: str = "") -> int:
-    """lines: [{"product_id", "qty", "cost_price", "expiry_date" (optional)}]. Returns the purchase id."""
+                     cheque_date: str | None = None, note: str = "", po_id: int | None = None,
+                     commit: bool = True) -> int:
+    """lines: [{"product_id", "qty", "cost_price", "expiry_date" (optional), "mfg_date" (optional)}].
+    Returns the purchase id. The same supplier invoice number can't be
+    entered twice for one supplier (3.0)."""
     if payment_method not in ("cash", "credit", "cheque"):
         raise ValueError("Payment must be cash, credit or cheque.")
     if not lines:
         raise ValueError("Add at least one item to the delivery.")
     if suppliers_module.get_supplier(conn, supplier_id) is None:
         raise ValueError("Choose the supplier this delivery came from.")
+    inv_no = (supplier_invoice_no or "").strip()
+    if inv_no and conn.execute(
+            "SELECT grn_no FROM purchases WHERE supplier_id=? AND UPPER(TRIM(supplier_invoice_no))=UPPER(?)",
+            (supplier_id, inv_no)).fetchone():
+        raise ValueError(f"Supplier invoice {inv_no} was already entered for this supplier.")
     clean = []
     for ln in lines:
         if conn.execute("SELECT 1 FROM products WHERE id=?", (ln["product_id"],)).fetchone() is None:
@@ -80,8 +88,21 @@ def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_metho
             raise ValueError("Each line needs a quantity above zero and a cost of zero or more.")
         if ln.get("expiry_date"):
             datetime.strptime(ln["expiry_date"], "%Y-%m-%d")
-        clean.append((ln["product_id"], qty, cost, ln.get("expiry_date") or None))
-    total = m.total(m.mul(q, c) for _, q, c, _ in clean)
+        if ln.get("mfg_date"):
+            datetime.strptime(ln["mfg_date"], "%Y-%m-%d")
+        clean.append((ln["product_id"], qty, cost, ln.get("expiry_date") or None, ln.get("mfg_date") or None))
+    total = m.total(m.mul(q, c) for _, q, c, _, _ in clean)
+    try:
+        return _write_purchase(conn, supplier_id, clean, total, payment_method, inv_no, staff_id, cheque_number,
+                               cheque_date, note, po_id, commit)
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _write_purchase(conn, supplier_id, clean, total, payment_method, supplier_invoice_no, staff_id, cheque_number,
+                    cheque_date, note, po_id, commit) -> int:
+    """All lines of one delivery are saved together or not at all (3.0)."""
     grn_no = _next_grn_no(conn)
     now = datetime.now().isoformat(timespec="seconds")
     cur = conn.execute(
@@ -92,15 +113,17 @@ def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_metho
     )
     purchase_id = cur.lastrowid
     first_batch = None
-    for product_id, qty, cost, expiry in clean:
+    for product_id, qty, cost, expiry, mfg in clean:
         # Each line becomes a batch. Credit is raised per line (it adds up to
         # the total); a cheque is recorded once for the whole delivery below.
         batch_id = pos_module.receive_stock(
             conn, product_id=product_id, qty=qty, cost_price=cost, expiry_date=expiry,
             supplier_id=supplier_id, batch_no=grn_no,
-            payment_method="credit" if payment_method == "credit" else "cash",
+            payment_method="credit" if payment_method == "credit" else "cash", commit=False,
         )
         first_batch = first_batch or batch_id
+        if mfg:
+            conn.execute("UPDATE stock_batches SET mfg_date=? WHERE id=?", (mfg, batch_id))
         conn.execute(
             """INSERT INTO purchase_items (purchase_id, product_id, batch_id, qty, cost_price, line_total, expiry_date)
                VALUES (?,?,?,?,?,?,?)""",
@@ -109,9 +132,12 @@ def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_metho
     if payment_method == "cheque":
         suppliers_module.record_purchase_payment(
             conn, supplier_id=supplier_id, batch_id=first_batch, amount=total, method="cheque",
-            cheque_number=cheque_number, cheque_date=cheque_date,
+            cheque_number=cheque_number, cheque_date=cheque_date, commit=False,
         )
-    conn.commit()
+    if po_id is not None:
+        conn.execute("UPDATE purchases SET po_id=? WHERE id=?", (po_id, purchase_id))
+    if commit:
+        conn.commit()
     return purchase_id
 
 

@@ -45,6 +45,7 @@ NAV_ITEMS = [
     # Stock
     ("📦 Inventory",    "inventory",   screens.InventoryScreen,    "Stock"),
     ("🚚 Suppliers",    "suppliers",   screens.SuppliersScreen,    "Stock"),
+    ("🧾 Purchase Orders", "purchase_orders", screens.PurchaseOrdersScreen, "Stock"),
     # People
     ("👥 Customers",    "customers",   screens.CustomersScreen,    "People"),
     ("👤 Staff",        "staff",       screens.StaffScreen,        "People"),
