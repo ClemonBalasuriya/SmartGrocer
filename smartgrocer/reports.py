@@ -272,7 +272,36 @@ def auto_backup_if_due(db_path: str | Path, backup_dir: str | Path, *, every_hou
             old.unlink()
         except OSError:
             pass
+    copy_backup_offsite(db_path, path)
     return path
+
+
+def copy_backup_offsite(db_path: str | Path, backup_file: str | Path, keep: int = 14) -> str | None:
+    """3.0: copy a FINISHED backup file to the folder the Owner chose
+    (app_settings.backup_copy_dir - a USB stick or a synced cloud folder).
+    Only the finished copy goes there; the live database never runs from
+    that folder. Returns the copy's path, or None when no folder is set or
+    it isn't reachable (the local backup is still there)."""
+    import shutil
+    try:
+        c = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+        try:
+            row = c.execute("SELECT value FROM app_settings WHERE key='backup_copy_dir'").fetchone()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    folder = Path(row[0]) if row and row[0] else None
+    if folder is None or not folder.exists():
+        return None
+    try:
+        target = folder / Path(backup_file).name
+        shutil.copy2(backup_file, target)
+        for old in sorted(folder.glob(f"{AUTO_BACKUP_PREFIX}_*.db"))[:-keep]:
+            old.unlink(missing_ok=True)
+        return str(target)
+    except OSError:
+        return None
 
 
 def last_backup_time(backup_dir: str | Path) -> datetime | None:

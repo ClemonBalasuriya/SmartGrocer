@@ -127,11 +127,12 @@ def marketing_list(conn) -> list:
 
 
 def member_card_text(conn, customer_id: int, width: int = 40) -> str:
-    from .receipts import SHOP_NAME
+    from . import settings_store
+    shop_name = settings_store.get(conn, "shop_name")
     c = conn.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
     code = ensure_member_code(conn, customer_id)
     w = width
-    return "\n".join([SHOP_NAME.center(w), "MEMBER CARD".center(w), "=" * w, c["name"][:w].center(w),
+    return "\n".join([shop_name.center(w), "MEMBER CARD".center(w), "=" * w, c["name"][:w].center(w),
                       code.center(w), (f"{(c['tier'] or '').capitalize()} member".center(w) if c["tier"] else ""),
                       "Show this at the till to earn points".center(w), "=" * w])
 

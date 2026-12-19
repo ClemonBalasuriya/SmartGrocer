@@ -509,9 +509,11 @@ def create_app(db_path: Path | str, *, secret_key: str | None = None, https: boo
                 if user["role"] != "owner" and not permissions.role_allows(conn, user["role"], perm):
                     return PlainTextResponse("Not allowed", status_code=403)
                 rep = report_catalog.run(conn, key, start, end)
+                from .. import settings_store
+                shop_name = settings_store.get(conn, "shop_name")
             finally:
                 conn.close()
-            data, media = exports.export(rep, fmt, period=f"{start} to {end_incl}")
+            data, media = exports.export(rep, fmt, period=f"{start} to {end_incl}", shop_name=shop_name)
             return Response(data, media_type=media, headers={
                 "Content-Disposition": f'attachment; filename="{key}_{start}_{end_incl}.{fmt}"',
                 "Cache-Control": "no-store"})

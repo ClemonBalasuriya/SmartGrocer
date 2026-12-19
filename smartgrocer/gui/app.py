@@ -114,6 +114,8 @@ class SmartGrocerApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_offline_sync_check()
         self.after(5_000, self._auto_backup_tick)  # first check shortly after start-up
+        self.customer_display = None
+        self.after(900, self._maybe_first_run)
 
         theme.apply_global_style()
         self.configure(fg_color=theme.BG_MAIN)
@@ -725,6 +727,17 @@ class SmartGrocerApp(ctk.CTk):
 
     _OFFLINE_SYNC_CHECK_INTERVAL_MS = 20_000
     _AUTO_BACKUP_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000  # look every 3 hours; backs up once a day
+
+    def _maybe_first_run(self):
+        """3.0: a brand-new shop (no sales yet, setup not done) gets the
+        shop-details wizard once, so receipts carry the shop's own name
+        and the Owner's default PIN gets replaced."""
+        try:
+            from .. import settings_store
+            if self.till_config["mode"] != "client" and settings_store.needs_setup(self.conn):
+                screens.open_setup_wizard(self, first_run=True)
+        except Exception:
+            logging.getLogger("smartgrocer").exception("first-run wizard")
 
     def _auto_backup_tick(self):
         """Daily automatic backup of this PC's own database (Main Till or a

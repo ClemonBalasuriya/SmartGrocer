@@ -42,9 +42,12 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: 
     ).fetchall()
 
     w = RECEIPT_WIDTH
-    lines = [
-        SHOP_NAME.center(w),
-        SHOP_TAGLINE.center(w),
+    from . import settings_store
+    shop = settings_store.shop(conn)
+    lines = [shop["shop_name"].center(w)]
+    lines += [x[:w].center(w) for x in (shop["shop_tagline"], shop["shop_address"],
+                                        f"Tel {shop['shop_phone']}" if shop["shop_phone"] else "") if x]
+    lines += [
         "=" * w,
         f"Invoice : {inv['invoice_no']}",
         f"Date    : {inv['datetime']}",
@@ -52,10 +55,11 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: 
         f"Customer: {inv['customer_name']}",
         "-" * w,
     ]
+    head = lines.index("=" * w) + 1
     if duplicate:
-        lines.insert(3, "*** DUPLICATE COPY ***".center(w))
+        lines.insert(head, "*** DUPLICATE COPY ***".center(w))
     if inv["voided"]:
-        lines.insert(3, "*** VOIDED ***".center(w))
+        lines.insert(head, "*** VOIDED ***".center(w))
     for it in items:
         name = it["name_en"][:22]
         lines.append(f"{name:<22}{it['qty']:>5g} x{it['unit_price']:>7.2f}")
@@ -78,7 +82,7 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: 
         lines.extend(tax_lines)
     lines.extend(_loyalty_lines(conn, inv, w))
     lines.append("=" * w)
-    lines.append("Thank you for shopping with us!".center(w))
+    lines.append(shop["receipt_footer"][:w].center(w))
     return "\n".join(lines)
 
 

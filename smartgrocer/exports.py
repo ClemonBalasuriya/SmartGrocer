@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 import io
 
-from .receipts import SHOP_NAME
+SHOP_NAME = "SmartGrocer"
 
 
 def _value(kind: str, v):
@@ -40,7 +40,7 @@ def to_csv(report) -> bytes:
     return buf.getvalue().encode("utf-8-sig")   # Excel opens UTF-8 CSV correctly with the BOM
 
 
-def to_xlsx(report, period: str = "") -> bytes:
+def to_xlsx(report, period: str = "", shop_name: str = SHOP_NAME) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -48,7 +48,7 @@ def to_xlsx(report, period: str = "") -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "".join("-" if ch in '\\/*?:[]' else ch for ch in title)[:31]  # Excel forbids these
-    ws.append([f"{SHOP_NAME} - {title}"])
+    ws.append([f"{shop_name} - {title}"])
     ws["A1"].font = Font(bold=True, size=14)
     ws.append([period])
     ws.append([])
@@ -83,7 +83,7 @@ def to_xlsx(report, period: str = "") -> bytes:
     return out.getvalue()
 
 
-def to_pdf(report, period: str = "") -> bytes:
+def to_pdf(report, period: str = "", shop_name: str = SHOP_NAME) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import getSampleStyleSheet
@@ -95,7 +95,7 @@ def to_pdf(report, period: str = "") -> bytes:
     doc = SimpleDocTemplate(buf, pagesize=landscape(A4) if wide else A4, leftMargin=12 * mm, rightMargin=12 * mm,
                             topMargin=12 * mm, bottomMargin=12 * mm, title=title)
     styles = getSampleStyleSheet()
-    story = [Paragraph(f"{SHOP_NAME} - {title}", styles["Title"]), Paragraph(period, styles["Normal"]),
+    story = [Paragraph(f"{shop_name} - {title}", styles["Title"]), Paragraph(period, styles["Normal"]),
              Spacer(1, 6)]
     data = [[label or key for key, label, _ in cols]]
     for r in rows:
@@ -124,10 +124,10 @@ FORMATS = {"csv": ("text/csv", to_csv), "xlsx": (
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", to_xlsx), "pdf": ("application/pdf", to_pdf)}
 
 
-def export(report, fmt: str, period: str = "") -> tuple[bytes, str]:
+def export(report, fmt: str, period: str = "", shop_name: str = SHOP_NAME) -> tuple[bytes, str]:
     """(file bytes, media type)."""
     if fmt not in FORMATS:
         raise ValueError("Format must be csv, xlsx or pdf.")
     media, fn = FORMATS[fmt]
-    data = fn(report) if fmt == "csv" else fn(report, period)
+    data = fn(report) if fmt == "csv" else fn(report, period, shop_name)
     return data, media

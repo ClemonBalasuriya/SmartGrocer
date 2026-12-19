@@ -16,7 +16,7 @@ import customtkinter as ctk
 
 from .. import association, forecasting, loyalty as loyalty_module, offers as offers_module, pos, promotions, reports
 from .. import cash_drawer as cash_drawer_module
-from .. import catalog_ext, customers_ext, purchase_orders
+from .. import catalog_ext, customers_ext, purchase_orders, settings_store
 from .. import customers as customers_module
 from .. import receipts as receipts_module
 from .. import suppliers as suppliers_module
@@ -2766,9 +2766,16 @@ class POSScreen(BaseScreen):
         the actual amount to collect before hitting Checkout rather than
         finding out only after confirming payment."""
         total = sum(line["qty"] * line["unit_price"] - line.get("discount", 0.0) for line in self.cart)
-        total -= self._promotion_preview()
+        promo = self._promotion_preview()
+        total -= promo
         payable = max(0.0, total - self._manual_discount_amount(total))
         self.payable_label.configure(text=f"TOTAL: LKR {payable:,.2f}")
+        display = getattr(self.app, "customer_display", None)
+        if display is not None:
+            try:
+                display.show_cart(self.cart, payable, promo + sum(ln.get("discount", 0.0) for ln in self.cart))
+            except Exception:  # the window was closed
+                self.app.customer_display = None
 
     def _promotion_preview(self) -> float:
         """Savings from promotion rules (promotions_engine) for the cart as
@@ -3000,6 +3007,12 @@ class POSScreen(BaseScreen):
 
         self.loyalty_points_var.set("0")
         self.voucher_code_var.set("")
+        display = getattr(self.app, "customer_display", None)
+        if display is not None:
+            try:
+                display.show_change(result.cash_paid, result.balance)
+            except Exception:
+                self.app.customer_display = None
 
         # ── POST-SALE: save receipt then show cash-tendered / confirmation ──
         try:
@@ -3471,7 +3484,8 @@ class InventoryScreen(BaseScreen):
                            ("Brand / Sub-category", self._open_brand_for_selected),
                            ("Import Excel / CSV", lambda: open_import_dialog(self)),
                            ("Adjustment Requests", lambda: open_adjustment_requests(self)),
-                           ("Turnover & Ageing", lambda: open_turnover_report(self))):
+                           ("Turnover & Ageing", lambda: open_turnover_report(self)),
+                           ("Print Labels", lambda: open_labels_dialog(self))):
             styled_button(btn_row3, label, cmd, kind="secondary").pack(side="left", padx=(0, 6))
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -6636,6 +6650,16 @@ class NetworkScreen(BaseScreen):
         styled_button(btn_row, "Owner Dashboard", self.open_owner_dashboard,
                       kind="primary").pack(side="left", padx=8)
 
+        setup_row = ctk.CTkFrame(body, fg_color="transparent")
+        setup_row.pack(fill="x", padx=12, pady=(10, 0))
+        ctk.CTkLabel(setup_row, text="Shop setup:", text_color=theme.TEXT_MUTED).pack(side="left", padx=(0, 6))
+        for label, cmd in (("Shop Details", lambda: open_setup_wizard(self, first_run=False)),
+                           ("Customer Display", lambda: open_customer_display(self)),
+                           ("Scale Labels", lambda: open_scale_settings(self)),
+                           ("Backup Copy Folder", lambda: open_backup_copy_settings(self)),
+                           ("Check for Updates", lambda: open_update_check(self))):
+            styled_button(setup_row, label, cmd, kind="secondary").pack(side="left", padx=4)
+
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))
         ctk.CTkLabel(
@@ -8218,11 +8242,11 @@ class LoyaltyScreen(BaseScreen):
         from .. import vouchers_print
         if printing_module.is_configured():
             try:
-                vouchers_print.print_voucher(v)
+                vouchers_print.print_voucher(v, settings_store.get(self.conn, "shop_name"))
                 return
             except Exception as e:
                 messagebox.showwarning("Not printed", str(e), parent=self)
-        show_text_report(self, "Voucher", vouchers_print.voucher_text(v))
+        show_text_report(self, "Voucher", vouchers_print.voucher_text(v, settings_store.get(self.conn, "shop_name")))
 
 
 
@@ -8537,7 +8561,8 @@ def open_export_dialog(parent) -> None:
             return
         try:
             rep = report_catalog.run(conn, key, start, end)
-            data, _media = exports.export(rep, fmt, period=f"{start} to {end_incl.isoformat()}")
+            data, _media = exports.export(rep, fmt, period=f"{start} to {end_incl.isoformat()}",
+                                          shop_name=settings_store.get(conn, "shop_name"))
             Path(path).write_bytes(data)
         except Exception as e:
             messagebox.showerror("Not exported", str(e), parent=dialog)
@@ -8546,3 +8571,181 @@ def open_export_dialog(parent) -> None:
         dialog.destroy()
 
     styled_button(dialog, "Export", go, kind="success").pack(pady=10)
+
+
+
+# ---------------------------------------------------------------------------
+# 3.0 setup: first-run wizard, customer display, scale labels, backup copy,
+# update check, label printing
+# ---------------------------------------------------------------------------
+
+def open_setup_wizard(parent, first_run: bool = False) -> None:
+    """Shop name/address/phone and receipt footer; on first run also the
+    Owner's own PIN (replacing the default) and loyalty on/off."""
+    conn = parent.conn
+    if not first_run:
+        staff_id = _logged_in_staff(parent)
+        if staff_id is None:
+            return
+        if permissions_module.role_of(conn, staff_id) not in ("owner", "admin"):
+            messagebox.showwarning("Not allowed", "Only the Owner or an Admin can change shop details.", parent=parent)
+            return
+    shop = settings_store.shop(conn)
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title("Welcome to SmartGrocer - shop setup" if first_run else "Shop details")
+    fit_dialog(dialog, 460, 640 if first_run else 480)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    body = ctk.CTkScrollableFrame(dialog, fg_color="transparent")
+    body.pack(fill="both", expand=True, padx=12, pady=8)
+    if first_run:
+        ctk.CTkLabel(body, text="Let's set up your shop. You can change all of this later\n"
+                     "(Network → Shop Details).", text_color=theme.TEXT_DARK, justify="left").pack(anchor="w", pady=6)
+    vars_ = {}
+    for key, label in (("shop_name", "Shop name (top of every receipt)"), ("shop_tagline", "Second line"),
+                       ("shop_address", "Address"), ("shop_phone", "Phone"), ("receipt_footer", "Receipt footer")):
+        ctk.CTkLabel(body, text=label, text_color=theme.TEXT_DARK, anchor="w").pack(fill="x", pady=(6, 0))
+        v = tk.StringVar(value=shop[key])
+        ctk.CTkEntry(body, textvariable=v).pack(fill="x")
+        vars_[key] = v
+    pin_var, pin2_var, loyalty_var = tk.StringVar(), tk.StringVar(), tk.IntVar(value=0)
+    if first_run:
+        ctk.CTkLabel(body, text="New Owner PIN (replaces the default 1234)", text_color=theme.TEXT_DARK,
+                     anchor="w").pack(fill="x", pady=(10, 0))
+        ctk.CTkEntry(body, textvariable=pin_var, show="•").pack(fill="x")
+        ctk.CTkLabel(body, text="Type it again", text_color=theme.TEXT_DARK, anchor="w").pack(fill="x", pady=(6, 0))
+        ctk.CTkEntry(body, textvariable=pin2_var, show="•").pack(fill="x")
+        ctk.CTkCheckBox(body, text="Use loyalty points (1 point per Rs. 100; 100 points = Rs. 50)",
+                        variable=loyalty_var).pack(anchor="w", pady=10)
+
+    def save():
+        try:
+            if first_run:
+                if pin_var.get() != pin2_var.get():
+                    raise ValueError("The two PINs are different.")
+                settings_store.complete_setup(
+                    conn, shop_name=vars_["shop_name"].get(), tagline=vars_["shop_tagline"].get(),
+                    address=vars_["shop_address"].get(), phone=vars_["shop_phone"].get(),
+                    footer=vars_["receipt_footer"].get(), owner_pin=pin_var.get() or None,
+                    loyalty_on=bool(loyalty_var.get()))
+            else:
+                if not vars_["shop_name"].get().strip():
+                    raise ValueError("Enter the shop's name.")
+                settings_store.set_many(conn, {k: v.get().strip() for k, v in vars_.items()})
+        except ValueError as e:
+            messagebox.showerror("Not saved", str(e), parent=dialog)
+            return
+        dialog.destroy()
+
+    def later():
+        settings_store.set(conn, "setup_done", "1")
+        dialog.destroy()
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Save", save, kind="success").pack(side="left", padx=6)
+    if first_run:
+        styled_button(row, "Skip for now", later, kind="secondary").pack(side="left", padx=6)
+
+
+def open_customer_display(parent) -> None:
+    app = parent.app
+    if getattr(app, "customer_display", None) is not None:
+        try:
+            app.customer_display.lift()
+            return
+        except Exception:
+            app.customer_display = None
+    from .customer_display import CustomerDisplay
+    app.customer_display = CustomerDisplay(app, settings_store.get(parent.conn, "shop_name"))
+    app.customer_display.protocol("WM_DELETE_WINDOW", lambda: (app.customer_display.destroy(),
+                                                              setattr(app, "customer_display", None)))
+    messagebox.showinfo("Customer display", "Drag the window onto the customer's screen and press F11 for "
+                        "full screen.", parent=parent)
+
+
+def open_scale_settings(parent) -> None:
+    conn = parent.conn
+    cfg = catalog_ext.scale_settings(conn)
+    raw = simpledialog.askstring(
+        "Scale labels",
+        "Labels from a weighing scale start with 2 (EAN-13).\n"
+        "Enter: on/off, weight/price, digits in the item code\n"
+        "(the usual setting is: on, weight, 5 - item code 5 digits, then the weight in grams)",
+        initialvalue=f"{'on' if cfg['scale_enabled'] == '1' else 'off'}, {cfg['scale_mode']}, {cfg['scale_code_digits']}",
+        parent=parent)
+    if not raw:
+        return
+    try:
+        on, mode, digits = [x.strip().lower() for x in raw.split(",")]
+        if on not in ("on", "off") or mode not in ("weight", "price") or not (4 <= int(digits) <= 6):
+            raise ValueError
+    except ValueError:
+        messagebox.showerror("Not saved", "Use: on, weight, 5", parent=parent)
+        return
+    settings_store.set_many(conn, {"scale_enabled": "1" if on == "on" else "0", "scale_mode": mode,
+                                   "scale_code_digits": digits})
+
+
+def open_backup_copy_settings(parent) -> None:
+    conn = parent.conn
+    folder = filedialog.askdirectory(parent=parent, title="Folder for a copy of each daily backup (USB or cloud folder)")
+    if not folder:
+        if messagebox.askyesno("Backup copy", "Stop copying backups to another folder?", parent=parent):
+            settings_store.set(conn, "backup_copy_dir", "")
+        return
+    settings_store.set(conn, "backup_copy_dir", folder)
+    messagebox.showinfo("Backup copy", f"Each daily backup will also be copied to:\n{folder}\n\n"
+                        "Only the finished backup file is copied - the shop's live data stays on this PC.",
+                        parent=parent)
+
+
+def open_update_check(parent) -> None:
+    from .. import updates
+    conn = parent.conn
+    url = settings_store.get(conn, "update_url")
+    if not url:
+        url = simpledialog.askstring("Updates", "Address of the update file (leave blank to install updates by hand):",
+                                     parent=parent) or ""
+        if not url:
+            return
+        settings_store.set(conn, "update_url", url.strip())
+
+    def work():
+        return updates.check(url)
+
+    def done(res):
+        if res["newer"]:
+            messagebox.showinfo("Update available", f"Version {res['latest']} is available (you have {res['current']}).\n"
+                                f"{res['link']}\n\nMake a backup, then run the installer when the shop is quiet.",
+                                parent=parent)
+        else:
+            messagebox.showinfo("Up to date", f"You have the latest version ({res['current']}).", parent=parent)
+
+    run_in_background(parent, work, done, lambda e: messagebox.showwarning("Update check", str(e), parent=parent))
+
+
+def open_labels_dialog(screen) -> None:
+    from .. import labels
+    conn = screen.conn
+    sel = [int(i) for i in screen.tree.selection()]
+    choice = simpledialog.askstring(
+        "Print labels", "Which items?\n  s = the items selected in the list\n  r = items whose price changed "
+        "in the last 7 days\nThen copies and layout, e.g. 's, 1, a4_24'\nLayouts: " + ", ".join(labels.LAYOUTS),
+        initialvalue="s, 1, a4_24", parent=screen)
+    if not choice:
+        return
+    try:
+        which, copies, layout = [x.strip() for x in choice.split(",")]
+        ids = sel if which == "s" else labels.recently_repriced(conn)
+        if not ids:
+            raise ValueError("No items to print - select some in the list first.")
+        pdf = labels.make_labels_pdf(labels.items_for_products(conn, ids, int(copies)), layout=layout)
+    except ValueError as e:
+        messagebox.showerror("Labels", str(e) or "Use: s, 1, a4_24", parent=screen)
+        return
+    path = filedialog.asksaveasfilename(parent=screen, defaultextension=".pdf", initialfile="labels.pdf",
+                                        filetypes=[("PDF", "*.pdf")])
+    if path:
+        Path(path).write_bytes(pdf)
+        receipts_module.open_for_printing(Path(path))

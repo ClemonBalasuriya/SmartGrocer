@@ -10,12 +10,12 @@ is always on the slip as well.
 from __future__ import annotations
 
 from . import printing
-from .receipts import RECEIPT_WIDTH, SHOP_NAME
+from .receipts import RECEIPT_WIDTH
 
 
-def voucher_text(v) -> str:
+def voucher_text(v, shop_name: str = "SmartGrocer") -> str:
     w = RECEIPT_WIDTH
-    lines = [SHOP_NAME.center(w), "GIFT VOUCHER".center(w), "=" * w,
+    lines = [shop_name.center(w), "GIFT VOUCHER".center(w), "=" * w,
              f"LKR {v['balance']:,.2f}".center(w), "", f"Code   : {v['code']}"]
     if v["expires_at"]:
         lines.append(f"Expires: {v['expires_at'][:10]}")
@@ -38,10 +38,10 @@ def qr_bytes(data: str, size: int = 6) -> bytes:
             + b"\x1b\x61\x00\n")                              # back to left
 
 
-def voucher_bytes(v) -> bytes:
-    body = printing.receipt_bytes(voucher_text(v), cut=False)
+def voucher_bytes(v, shop_name: str = "SmartGrocer") -> bytes:
+    body = printing.receipt_bytes(voucher_text(v, shop_name), cut=False)
     return body + qr_bytes(v["code"]) + printing.receipt_bytes("\n", cut=True)
 
 
-def print_voucher(v) -> None:
-    printing.send(voucher_bytes(v), printing.load_config())
+def print_voucher(v, shop_name: str = "SmartGrocer") -> None:
+    printing.send(voucher_bytes(v, shop_name), printing.load_config())

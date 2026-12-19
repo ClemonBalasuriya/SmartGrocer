@@ -1,5 +1,86 @@
 # Changelog
 
+## 3.0.0 (December 2026, branch `core-hardening`) - the feature build
+
+Schema version 3 (`smartgrocer/schema_v3.py`): additions only - new tables and new columns,
+nothing dropped or rewritten. Upgrades in place from 1.x or 2.0 on first start.
+
+### Phase 0 - loyalty, vouchers and API fixed
+- The first loyalty version (found uncommitted in the working copy, committed as found in
+  `5687022`) broke the all-or-nothing checkout (`executescript` commits mid-sale) and would
+  crash Cashier tills. Fixed; one regression test per bug in `tests/test_loyalty.py`.
+- Points and vouchers are tenders (`invoice_payments` methods `points`, `voucher`); the invoice
+  total stays the sum of its lines. Whole-step redemption only; partial returns take back a
+  matching share of points; voids reverse everything; vouchers can be spent (also in part) at
+  the till and get money back on returns/voids; voucher codes have a check digit.
+- Points and vouchers are refused on an offline Cashier till (balances live on the Main Till).
+- REST API: read-only connection, `/api/system/health` does no database work,
+  `/api/system/integrity` is Owner/Admin only, API docs hidden unless `SMARTGROCER_API_DOCS=1`.
+  The dashboard still starts if FastAPI is missing.
+
+### Phase 1 - checkout and cash
+- Bill discount stored on the invoice with its reason. Price override per line with a reason
+  and the `sale.price_override` permission (or a manager's PIN).
+- Minimum selling price per product (always needs approval to go below); below-cost sales warn,
+  and can be blocked (`shop_settings.block_below_cost`).
+- Customer special prices. Bank transfer and LankaQR tenders; references for card, transfer,
+  LankaQR and cheque.
+- Cash in / cash out with reasons (approval above a limit), cashier shift hand-over with each
+  cashier's over/short, X report any time and Z report at day close, past Z reports.
+- Drawer cash is now exact when a refund goes back onto points or a voucher.
+
+### Phase 2 - roles and permissions
+- Seven roles: Owner, Administrator, Manager, Supervisor, Stock Manager, Accountant, Cashier.
+- Staff -> Role Permissions: the Owner switches any permission on/off per role; every change
+  logged. The Owner always keeps every permission. Nobody approves their own request.
+- Profit, expenses and payables stay Owner/Accountant-only by default (as in 2.0).
+
+### Phase 3 - promotions and loyalty tiers
+- Promo Rules screen: buy-one-get-one, buy X get Y (same or other items, free or % off), bundle
+  price, % off, LKR off each, happy hour; dates, days, hours, priority, stacking, total and
+  per-customer limits, named customers only, minimum tier. Applied automatically at checkout;
+  savings shown live in the cart; usage freed again when a sale is voided.
+- Research offers (`offers.py`) and research promotion modules unchanged.
+- Silver / Gold / Platinum by 12-month spend, point multipliers, birthday points once a year,
+  points -> voucher and voucher -> points, voucher slips with QR code. Loyalty screen.
+
+### Phase 4 - products and inventory
+- Brands, sub-categories, automatic price history, bulk price update with preview and rounding,
+  pack (case) barcodes, scale-label barcodes (EAN-13 starting 2: weight or price), max stock and
+  reorder suggestions, minimum price, adjustments above a value limit wait for approval,
+  Excel/CSV product import with a dry run, manufacture dates, turnover and stock ageing.
+
+### Phase 5 - purchasing
+- Purchase orders: draft -> approved -> part received -> received / cancelled; approval above a
+  limit by someone else; receive in parts; PO from the reorder list; printable PO.
+- The same supplier invoice number can't be entered twice; a delivery is saved all-or-nothing.
+
+### Phase 6 - customers
+- Category, birthday, email, marketing consent with date, member code with check digit (member
+  card with QR; scan it at the till instead of typing the phone), special prices, summary.
+- No messages are sent to customers (no provider chosen yet); consent is recorded for later.
+
+### Phase 7 - owner dashboard
+- Sidebar menu (slide-out on phones), alert bell, new Loyalty, Promotions, Purchasing and Reports
+  pages, search / sort / paging on every table, hover values on charts. Pages open by permission:
+  Managers and Accountants can log in.
+
+### Phase 8 - reports
+- 17 reports in one catalogue (`report_catalog.py`), exported as Excel (with totals), PDF or CSV
+  from the till (Reports -> Export) or the dashboard (Reports page).
+
+### Phase 9 - hardware and deployment
+- First-run wizard (shop details on receipts, new Owner PIN, loyalty on/off); Shop Details later.
+- Customer display window for a second screen. Shelf / barcode labels as PDF (A4 sheets or label
+  rolls). Scale-label settings. Each daily backup also copied to a folder you choose (USB or a
+  synced folder). Manual "Check for Updates" against an address you set - nothing installs itself.
+- Windows build: `installer/smartgrocer.spec` (now in git), app icon, installer version 3.0.0.
+- Cashier-till rows accept `row[0]` as well as `row["name"]`, and cursors can be looped over.
+
+### Not done (needs your decision)
+- Live IRD RAMIS connection (needs official specifications), card-terminal integration, cloud /
+  multi-branch, customer SMS, integer-cent money columns, splitting `gui/screens.py`.
+
 ## 2.0.0 (December 2026, branch `core-hardening`) - roadmap phases 4-12
 
 ### Phase 4 - records that can't be quietly changed

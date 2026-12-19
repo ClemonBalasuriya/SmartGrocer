@@ -28,6 +28,10 @@ pydantic==2.14.4
 pydantic_core==2.50.5
 httpx2==2.18.1
 
+# Report exports (Excel / PDF) and printable labels (exports.py, labels.py).
+openpyxl==3.1.5
+reportlab==5.0.1
+
 # Thermal receipt printers installed in Windows (printing.py, mode "windows"). Not needed for
 # network (IP) printers or when no thermal printer is used.
 pywin32; sys_platform == "win32"

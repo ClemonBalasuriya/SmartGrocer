@@ -15,6 +15,15 @@ rather than depending on getting a real export file from a cooperating shop.
 An importer for a real PLU/REP export can be added later (see *Extending*
 below) once you have one.
 
+## SmartGrocer 3.0 (December 2026)
+
+Loyalty points with Silver/Gold/Platinum tiers and vouchers, a promotion rules engine (BOGO,
+buy X get Y, bundles, happy hours), seven staff roles with Owner-editable permissions, cash
+in/out, shift hand-over, X/Z reports, purchase orders, price history and bulk price changes,
+pack and scale barcodes, label printing, a customer display, 17 reports as Excel/PDF/CSV, and
+a redesigned owner dashboard. Upgrade steps: [docs/UPGRADE_GUIDE_3.0.md](docs/UPGRADE_GUIDE_3.0.md).
+Everything that changed: [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
 ## SmartGrocer 2.0 (December 2026)
 
 After a full technical review, checkout, offline sync, logins, the LAN server and backups
