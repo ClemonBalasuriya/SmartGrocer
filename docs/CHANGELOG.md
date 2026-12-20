@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.5.0 (20 December 2026) - screens split into modules (no change in behaviour)
+
+- `gui/screens.py` (9,522 lines) is now split into `gui/views/`: `common.py` (imports, buttons, dropdowns,
+  BaseScreen, shared dialogs), `dashboard_screen`, `pos_screen`, `inventory_screen`, `analytics_screens`,
+  `reports_screen`, `customers_screen`, `offers_screens`, `suppliers_screens`, `staff_screens`,
+  `network_screen`, `cash_screens`. Largest module ~2,150 lines.
+- `gui/screens.py` re-exports every name, so `screens.POSScreen`, `screens.open_delivery_dialog`, etc.
+  work exactly as before (app.py and screens_ext.py unchanged).
+- Done by a script: every one of the 71 top-level classes/functions was checked to be identical to the
+  original (syntax-tree comparison; only `from ..` -> `from ...` because the code moved one folder
+  deeper), and every name each module uses resolves. New test `tests/test_gui_split.py`.
+- Note for anyone patching screens in tests: patch the name in the module that uses it
+  (e.g. `smartgrocer.gui.views.inventory_screen.fit_dialog`), not in `screens`.
+
 ## 3.4.0 (20 December 2026) - from the software review
 
 Stock (`stock_ext.py`): store room / warehouse locations and transfers (shop floor = the rest; refill
