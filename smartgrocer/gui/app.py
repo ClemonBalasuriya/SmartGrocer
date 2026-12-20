@@ -863,6 +863,20 @@ class SmartGrocerApp(ctk.CTk):
                     c.close()
             screens.run_in_background(self, loyalty_work, lambda _r: None,
                                       lambda e: logging.getLogger("smartgrocer").warning("loyalty tick: %s", e))
+
+            def cloud_work():
+                # 3.7: send this branch's summary to SmartGrocer Cloud (only if set up; offline is fine)
+                from .. import cloud_sync, reliability
+                c = db.get_conn(db_path, check_same_thread=False)
+                try:
+                    if not cloud_sync.is_configured(c):
+                        return None
+                    with reliability.track(c, "Cloud sync"):
+                        return cloud_sync.sync(c)
+                finally:
+                    c.close()
+            screens.run_in_background(self, cloud_work, lambda _r: None,
+                                      lambda e: logging.getLogger("smartgrocer").warning("cloud sync: %s", e))
         self.after(self._AUTO_BACKUP_CHECK_INTERVAL_MS, self._auto_backup_tick)
 
     def _schedule_offline_sync_check(self):

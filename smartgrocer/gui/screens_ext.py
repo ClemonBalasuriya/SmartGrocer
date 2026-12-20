@@ -601,3 +601,129 @@ def open_jobs_dialog(screen) -> None:
     _buttons(d, [("Check Latest Backup Now", check_now, "primary"), ("Refresh", load, "secondary"),
                  ("Close", d.destroy, "secondary")])
     load()
+
+
+# --------------------------------------------------------------------------- 3.7 cloud, card terminal, kiosk
+
+def open_cloud_dialog(screen) -> None:
+    """Connect this till to SmartGrocer Cloud, sync, see the licence, ship/receive branch transfers."""
+    from .. import cloud_sync
+    conn = screen.conn
+    d = _dialog(screen, "Cloud and Branches", 860, 560)
+    info = ctk.CTkLabel(d, text="", wraplength=820, justify="left")
+    info.pack(anchor="w", padx=16, pady=(12, 4))
+    tree = _table(d, ["#", "Item", "Qty", "From", "To", "Status"],
+                  {"#": 50, "Item": 240, "Qty": 60, "From": 150, "To": 150, "Status": 90}, rows=8)
+    rows: dict[str, dict] = {}
+
+    def refresh_info():
+        if not cloud_sync.is_configured(conn):
+            info.configure(text="Not connected. Ask SmartGrocer support for the cloud address and this branch's till key, "
+                                "then press 'Connect'. Selling never depends on the cloud.")
+            return
+        lic = cloud_sync.licence_status(conn)
+        last = conn.execute("SELECT value FROM app_settings WHERE key='cloud_last_sync'").fetchone()
+        br = conn.execute("SELECT value FROM app_settings WHERE key='cloud_branch'").fetchone()
+        info.configure(text=f"Connected as {br[0] if br else '?'}. Last sync: {last[0][:16] if last else 'never'}.\n"
+                            f"Licence: {lic['message']}")
+
+    def connect():
+        if not _need(screen, "staff.manage", d):
+            return
+        url = simpledialog.askstring("Cloud", "Cloud address (https://...):", parent=d)
+        key = simpledialog.askstring("Cloud", "This branch's till key (sgk_...):", parent=d, show="*") if url else None
+        if url and key:
+            try:
+                cloud_sync.configure(conn, url, key)
+            except ValueError as e:
+                messagebox.showerror("Cloud", str(e), parent=d)
+                return
+            sync_now()
+
+    def sync_now():
+        def done(res):
+            if not res["ok"]:
+                messagebox.showwarning("Cloud", res.get("message", "Not synced."), parent=d)
+            refresh_info()
+            load_transfers()
+        run_in_background(d, lambda: _with_conn(screen, cloud_sync.sync), done,
+                          lambda e: messagebox.showerror("Cloud", f"Could not reach the cloud: {e}", parent=d))
+
+    def load_transfers():
+        tree_clear(tree)
+        rows.clear()
+        if not cloud_sync.is_configured(conn):
+            return
+
+        def done(res):
+            me = res.get("branch_id")
+            for t in res.get("transfers", []):
+                rows[str(t["id"])] = {**t, "_out": t["from_branch"] == me}
+                tree_insert(tree, (t["id"], t["name"] or t["code"], t["qty"], t["from_name"], t["to_name"], t["status"]),
+                            iid=str(t["id"]))
+        run_in_background(d, lambda: _with_conn(screen, cloud_sync.transfers), done, lambda e: None)
+
+    def ship_or_receive():
+        sel = tree.selection()
+        if not sel:
+            return
+        t = rows[sel[0]]
+        try:
+            if t["_out"] and t["status"] == "requested":
+                if not _need(screen, "stock.adjust", d) or not messagebox.askyesno(
+                        "Send stock", f"Take {t['qty']:g} x {t['name'] or t['code']} out of stock here and send it to "
+                        f"{t['to_name']}?", parent=d):
+                    return
+                cloud_sync.ship_transfer(conn, t, staff_id=_staff(screen))
+            elif not t["_out"] and t["status"] == "shipped":
+                if not _need(screen, "stock.receive", d):
+                    return
+                exp = simpledialog.askstring("Receive", "Expiry date on the packs (YYYY-MM-DD; blank if none):",
+                                             parent=d) or None
+                cloud_sync.receive_transfer(conn, t, expiry_date=exp)
+            else:
+                messagebox.showinfo("Transfer", "Nothing to do here for this transfer yet.", parent=d)
+                return
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Transfer", str(e), parent=d)
+        load_transfers()
+
+    _buttons(d, [("Connect", connect, "secondary"), ("Sync Now", sync_now, "primary"),
+                 ("Send / Receive Selected", ship_or_receive, "success"), ("Close", d.destroy, "secondary")])
+    refresh_info()
+    load_transfers()
+
+
+def _with_conn(screen, fn):
+    """Background work needs its own database connection (SQLite threads)."""
+    from .. import db
+    c = db.get_conn(screen.app.db_path, check_same_thread=False)
+    try:
+        return fn(c)
+    finally:
+        c.close()
+
+
+def open_card_terminal_dialog(screen) -> None:
+    from .. import card_terminal
+    conn = screen.conn
+    s = card_terminal.settings(conn)
+    devices = card_terminal.detect_devices()
+    text = ("Card terminal\n\n" + "\n".join(f"- {k}: {v}" for k, v in card_terminal.MODES.items())
+            + f"\n\nNow: {s['mode']}; approval code required: {'yes' if s['require_approval'] else 'no'}.\n\n"
+            "Devices plugged into this PC:\n" + ("\n".join(f"  {x['port']}  {x['description']}" for x in devices)
+                                                 or "  none found")
+            + "\n\nA plugged-in bank terminal shows up here, but the till can only send it amounts after the bank "
+              "provides its integration (ECR) specification. Until then use it standalone.")
+    show_text_report(screen, "Card terminal", text)
+    if _need(screen, "staff.manage") and messagebox.askyesno(
+            "Card terminal", "Require the terminal's approval code for every card sale?\n"
+                             "(Recommended - lets you match card sales to the bank's settlements.)"):
+        card_terminal.save_settings(conn, mode="standalone", require_approval=True)
+    elif _need(screen, "staff.manage"):
+        card_terminal.save_settings(conn, mode="standalone", require_approval=False)
+
+
+def open_kiosk(screen) -> None:
+    from .views.kiosk_screen import open_kiosk as _open
+    _open(screen.app)

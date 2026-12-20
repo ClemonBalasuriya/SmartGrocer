@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.7.0 (20 December 2026) - cloud, branches, owner app, subscriptions, card terminal, self-checkout
+
+- **SmartGrocer Cloud** (`smartgrocer_cloud/`, runs on any server with Docker; `cloud/docker-compose.yml`
+  with Caddy for automatic HTTPS). Tills send daily sales (cents), product sales, stock levels and alerts;
+  no customer or staff personal data. See docs/CLOUD_GUIDE.md.
+- **Branches**: owner sees every branch, finds stock across branches and requests transfers; the
+  sending till ships (stock out, ledger `adjust`), the receiving till receives (batch `TRF-<id>`).
+- **Owner web app (PWA)** at `/app` - installable on Android and iPhone, works with a weak connection.
+- **Subscriptions**: Ed25519-signed licences (checked offline by the till); renewal by bank transfer
+  (admin page) or PayHere card payment, one-off or monthly recurring, per PayHere's Checkout/Recurring
+  API documentation (`md5sig` verified, status 2 only, duplicates ignored). The till never stops
+  selling; reminders, 14-day grace, then cloud features pause.
+- **Till**: `cloud_sync.py`, Network -> Cloud & Branches, sync every few hours (tracked in Background
+  Jobs), licence reminders on the dashboard.
+- **Card terminal**: standalone mode with an optional compulsory approval code per card sale (matches
+  bank settlements); lists devices plugged into the PC; integrated mode waits for a bank's ECR
+  specification (no protocol is guessed). **Self-checkout kiosk**: customers scan, bill is held, pay at
+  the counter; staff PIN to leave. See docs/HARDWARE_AND_RAMIS.md.
+- **RAMIS**: the IRD has not published the Web API specification; request it from
+  ramis.webapi@ird.gov.lk (docs/HARDWARE_AND_RAMIS.md). The adapter stays off until then.
+
 ## 3.6.0 (20 December 2026) - money in integer cents (stage 1 of 2)
 
 - Every money column (67 columns in 31 tables: bills, bill lines, payments, prices, costs, vouchers,

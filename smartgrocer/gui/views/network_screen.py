@@ -127,6 +127,14 @@ class NetworkScreen(BaseScreen):
         from .. import screens_ext   # 3.4
         styled_button(research_row, "Background Jobs & Backup Check", lambda: screens_ext.open_jobs_dialog(self),
                       kind="secondary").pack(side="left", padx=4)
+        # 3.7: cloud / branches, card terminal, self-checkout
+        cloud_row = ctk.CTkFrame(body, fg_color="transparent")
+        cloud_row.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(cloud_row, text="Cloud & devices:", text_color=theme.TEXT_MUTED).pack(side="left", padx=(0, 6))
+        for label, fn in (("Cloud & Branches", screens_ext.open_cloud_dialog),
+                          ("Card Terminal", screens_ext.open_card_terminal_dialog),
+                          ("Start Self-Checkout", screens_ext.open_kiosk)):
+            styled_button(cloud_row, label, lambda f=fn: f(self), kind="secondary").pack(side="left", padx=4)
 
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))

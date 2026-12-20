@@ -102,3 +102,7 @@ from .views.cash_screens import (  # noqa: F401
     open_x_report,
     open_z_report_picker,
 )
+from .views.kiosk_screen import (  # noqa: F401  (3.7)
+    KioskWindow,
+    open_kiosk,
+)

@@ -210,6 +210,14 @@ class DashboardScreen(BaseScreen):
                     "Take them off the shelf today: Inventory > Expired Stock.")}] + list(cards)
         except Exception:  # noqa: BLE001 - an alert must never break the dashboard
             pass
+        try:   # 3.7: subscription licence reminder (selling never stops)
+            from ... import cloud_sync
+            if cloud_sync.is_configured(self.conn):
+                lic = cloud_sync.licence_status(self.conn)
+                if lic["state"] in ("grace", "expired", "invalid") or (lic["state"] == "active" and lic.get("days_left", 99) <= 14):
+                    cards = [{"kind": "warning", "text": "SmartGrocer licence: " + lic["message"]}] + list(cards)
+        except Exception:  # noqa: BLE001
+            pass
         try:   # 3.3: shelf checks (older packs behind newer, two prices, till signals)
             sh = shelf_module.summary(self.conn)
             if sh["count"]:

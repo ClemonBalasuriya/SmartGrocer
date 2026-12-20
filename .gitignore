@@ -25,3 +25,7 @@ dist/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# 3.7 cloud secrets
+cloud/.env
+cloud-data/

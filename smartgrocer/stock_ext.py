@@ -268,3 +268,28 @@ def valuation(conn) -> list[dict]:
                     "qty": m.qty(q), "fifo_value": m.money(r["fifo"]), "avg_cost": m.money(wac),
                     "wac_value": m.money(q * wac)})
     return out
+
+
+def remove_for_transfer(conn, product_id: int, qty: float, *, ref: str, staff_id: int | None = None) -> None:
+    """Stock leaving for another branch (3.7): taken from the first-expiring
+    batches, recorded in the stock ledger as 'adjust' with the transfer as ref."""
+    from . import ledger, pos
+    qty = m.qty(qty)
+    if qty <= 0:
+        raise ValueError("Quantity must be more than zero.")
+    if _on_hand(conn, product_id) + m.QTY_EPSILON < qty:
+        raise ValueError(f"Only {_on_hand(conn, product_id):g} in stock here.")
+    left = qty
+    try:
+        for b in pos._fifo_batches(conn, product_id):
+            if left <= m.QTY_EPSILON:
+                break
+            take = min(float(b["qty_remaining"]), left)
+            conn.execute("UPDATE stock_batches SET qty_remaining = ROUND(qty_remaining - ?, 3)" + ledger.label_sql()
+                         + " WHERE id=?", (take, *ledger.label_params("adjust", ref[:80]), b["id"]))
+            left = m.qty(left - take)
+        consume_from_locations_if_floor_short(conn, product_id)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise

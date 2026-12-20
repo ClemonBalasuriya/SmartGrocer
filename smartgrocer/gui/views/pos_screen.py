@@ -94,6 +94,16 @@ def prompt_split_payment(parent, total: float) -> list[tuple[str, float]] | None
         if not payments:
             messagebox.showerror("Nothing entered", "Enter at least one payment amount.")
             return
+        try:   # 3.7: card payments may need the terminal's approval code
+            from ... import card_terminal
+            conn_ = getattr(parent, "conn", None)
+            for m_, _amt, ref_ in payments:
+                problem = card_terminal.check_reference(conn_, m_, ref_) if conn_ is not None else None
+                if problem:
+                    messagebox.showerror("Card approval code", problem)
+                    return
+        except ImportError:
+            pass
         paid_sum = round(sum(p[1] for p in payments), 2)
         if abs(paid_sum - total) > 0.01:
             messagebox.showerror("Amount mismatch",
@@ -1707,6 +1717,19 @@ class POSScreen(BaseScreen):
                 return  # cashier cancelled the split-payment dialog
         elif payment_choice == "credit":
             cash_paid = 0.0
+        elif payment_choice == "card":
+            from ... import card_terminal   # 3.7: approval code from the terminal slip, when required
+            if card_terminal.settings(self.conn)["require_approval"] and due_now > 0:
+                code = simpledialog.askstring(
+                    "Card payment", f"Charge LKR {due_now:,.2f} on the card terminal, then enter its approval code\n"
+                    "(optionally / last 4 digits, e.g. 123456/4417):", parent=self)
+                if code is None:
+                    return
+                problem = card_terminal.check_reference(self.conn, "card", code)
+                if problem:
+                    messagebox.showerror("Card approval code", problem)
+                    return
+                payments = [("card", due_now, code.strip().upper())]
 
         sale_kwargs = dict(
             staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
