@@ -94,13 +94,13 @@ def loyalty_page(conn, start: str, end: str) -> dict:
     redeemed = -conn.execute("SELECT COALESCE(SUM(points),0) FROM loyalty_ledger WHERE entry_type='redeem' "
                              "AND created_at >= ? AND created_at < ?", (start, end)).fetchone()[0]
     top = [dict(r) for r in conn.execute(
-        """SELECT c.name, COALESCE(c.tier,'') AS tier, COUNT(i.id) AS visits, COALESCE(SUM(i.net_total),0) AS spend
+        """SELECT c.name, COALESCE(c.tier,'') AS tier, COUNT(i.id) AS visits, COALESCE((SUM(i.net_total_cents)/100.0),0) AS spend
            FROM invoices i JOIN customers c ON c.id = i.customer_id
            WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ? AND c.name <> 'Walk-in'
            GROUP BY c.id ORDER BY spend DESC LIMIT 20""", (start, end))]
     member_sales = conn.execute(
         """SELECT COALESCE(SUM(CASE WHEN c.name IS NOT NULL AND c.name <> 'Walk-in' THEN i.net_total END),0),
-                  COALESCE(SUM(i.net_total),0)
+                  COALESCE((SUM(i.net_total_cents)/100.0),0)
            FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id
            WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ?""", (start, end)).fetchone()
     today = date.today()

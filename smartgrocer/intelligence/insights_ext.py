@@ -118,7 +118,7 @@ def price_sensitivity(conn, window_days: int = 28, min_units: float = 0.2) -> li
 
 def profitability(conn, start: str, end: str) -> list[dict]:
     rows = conn.execute(
-        """SELECT ii.product_id, p.name_en, p.category, SUM(ii.qty) units, SUM(ii.line_total) sales,
+        """SELECT ii.product_id, p.name_en, p.category, SUM(ii.qty) units, (SUM(ii.line_total_cents)/100.0) sales,
                   SUM(ii.qty * COALESCE(b.cost_price, p.cost_price)) cost
            FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id JOIN products p ON p.id=ii.product_id
            LEFT JOIN stock_batches b ON b.id=ii.batch_id
@@ -169,7 +169,7 @@ def customer_value(conn, as_of: str | None = None) -> list[dict]:
     out = []
     for r in conn.execute(
             """SELECT c.id, c.name, MIN(i.datetime) first, MAX(i.datetime) last, COUNT(i.id) visits,
-                      SUM(i.net_total) spend
+                      (SUM(i.net_total_cents)/100.0) spend
                FROM customers c JOIN invoices i ON i.customer_id=c.id AND i.voided=0
                GROUP BY c.id"""):
         first = date.fromisoformat(r["first"][:10])

@@ -29,13 +29,13 @@ def dashboard_kpis(conn: sqlite3.Connection, as_of: date | None = None) -> dict:
     thirty_days_ago = (as_of - timedelta(days=30)).isoformat()
 
     today_sales = conn.execute(
-        "SELECT COALESCE(SUM(net_total),0) v, COUNT(*) n FROM invoices "
+        "SELECT COALESCE((SUM(net_total_cents)/100.0),0) v, COUNT(*) n FROM invoices "
         "WHERE datetime >= ? AND datetime < ? AND voided=0",
         (today, tomorrow),
     ).fetchone()
 
     margin_row = conn.execute(
-        """SELECT COALESCE(SUM(ii.line_total),0) rev,
+        """SELECT COALESCE((SUM(ii.line_total_cents)/100.0),0) rev,
                   COALESCE(SUM(ii.qty * COALESCE(b.cost_price, p.cost_price)),0) cost
            FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
            JOIN products p ON p.id = ii.product_id
@@ -69,7 +69,7 @@ def dashboard_kpis(conn: sqlite3.Connection, as_of: date | None = None) -> dict:
         (thirty_days_ago,),
     ).fetchone()
 
-    total_waste_value = conn.execute("SELECT COALESCE(SUM(value_lost),0) v FROM waste_events").fetchone()["v"]
+    total_waste_value = conn.execute("SELECT COALESCE((SUM(value_lost_cents)/100.0),0) v FROM waste_events").fetchone()["v"]
 
     return {
         "date": today,
@@ -86,7 +86,7 @@ def dashboard_kpis(conn: sqlite3.Connection, as_of: date | None = None) -> dict:
 def daily_sales_summary(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row]:
     start, end = day.isoformat(), (day + timedelta(days=1)).isoformat()
     return conn.execute(
-        """SELECT p.name_en, SUM(ii.qty) qty, SUM(ii.line_total) revenue
+        """SELECT p.name_en, SUM(ii.qty) qty, (SUM(ii.line_total_cents)/100.0) revenue
            FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id JOIN products p ON p.id=ii.product_id
            WHERE i.datetime >= ? AND i.datetime < ? AND i.voided=0 GROUP BY p.id ORDER BY revenue DESC""",
         (start, end),
@@ -96,7 +96,7 @@ def daily_sales_summary(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row
 def best_sellers(conn: sqlite3.Connection, days: int = 30, top_n: int = 15) -> list[sqlite3.Row]:
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     return conn.execute(
-        """SELECT p.id AS product_id, p.name_en, p.category, SUM(ii.qty) qty, SUM(ii.line_total) revenue
+        """SELECT p.id AS product_id, p.name_en, p.category, SUM(ii.qty) qty, (SUM(ii.line_total_cents)/100.0) revenue
            FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id JOIN products p ON p.id=ii.product_id
            WHERE i.voided=0 AND i.datetime >= ?
            GROUP BY p.id ORDER BY revenue DESC LIMIT ?""",
@@ -111,7 +111,7 @@ def customer_top_items(conn: sqlite3.Connection, customer_id: int, top_n: int = 
     once that customer is identified at checkout, in place of the
     shop-wide best_sellers list above."""
     return conn.execute(
-        """SELECT p.id AS product_id, p.name_en, p.category, SUM(ii.qty) qty, SUM(ii.line_total) revenue
+        """SELECT p.id AS product_id, p.name_en, p.category, SUM(ii.qty) qty, (SUM(ii.line_total_cents)/100.0) revenue
            FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id JOIN products p ON p.id=ii.product_id
            WHERE i.voided=0 AND i.customer_id=?
            GROUP BY p.id ORDER BY qty DESC LIMIT ?""",
@@ -136,7 +136,7 @@ def low_stock_alert(conn: sqlite3.Connection) -> list[dict]:
 def cashier_daily_statement(conn: sqlite3.Connection, staff_id: int, day: date) -> dict:
     start, end = day.isoformat(), (day + timedelta(days=1)).isoformat()
     rows = conn.execute(
-        """SELECT payment_type, COUNT(*) n, COALESCE(SUM(net_total),0) total
+        """SELECT payment_type, COUNT(*) n, COALESCE((SUM(net_total_cents)/100.0),0) total
            FROM invoices WHERE staff_id=? AND datetime >= ? AND datetime < ? AND voided=0
            GROUP BY payment_type""",
         (staff_id, start, end),
@@ -168,7 +168,7 @@ def credit_outstanding_summary(conn: sqlite3.Connection) -> list[dict]:
 def returns_summary(conn: sqlite3.Connection, days: int = 30) -> list[dict]:
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     rows = conn.execute(
-        """SELECT p.name_en, p.category, COUNT(*) events, SUM(r.qty) qty, SUM(r.refund_amount) refunded
+        """SELECT p.name_en, p.category, COUNT(*) events, SUM(r.qty) qty, (SUM(r.refund_amount_cents)/100.0) refunded
            FROM returns r JOIN products p ON p.id = r.product_id
            WHERE r.returned_at >= ?
            GROUP BY p.id ORDER BY refunded DESC""",
@@ -180,7 +180,7 @@ def returns_summary(conn: sqlite3.Connection, days: int = 30) -> list[dict]:
 def waste_summary(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
         """SELECT p.name_en, p.category, COUNT(*) events, SUM(w.qty_wasted) qty,
-                  SUM(w.value_lost) value_lost
+                  (SUM(w.value_lost_cents)/100.0) value_lost
            FROM waste_events w JOIN products p ON p.id = w.product_id
            GROUP BY p.id ORDER BY value_lost DESC"""
     ).fetchall()

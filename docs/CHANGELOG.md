@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.6.0 (20 December 2026) - money in integer cents (stage 1 of 2)
+
+- Every money column (67 columns in 31 tables: bills, bill lines, payments, prices, costs, vouchers,
+  credit, cash counts, expenses, supplier payments...) has an INTEGER twin in cents, e.g.
+  `invoices.net_total_cents`. Database triggers set it on every insert and update, whatever code writes
+  the row (till, offline replay, imports, dashboard). Existing rows are filled in during the upgrade.
+- Totals are now added up in cents: 62 sums in cash-up / X / Z reports, profit and loss, report
+  catalogue, dashboard figures, VAT, finance checks, assistant, vouchers and loyalty use
+  `SUM(x_cents)/100.0` - exact to the cent over any number of bills.
+- `cents.audit()` checks every amount against its twin and finds amounts with fractions of a cent;
+  it runs in the upgrade rehearsal (which now stops if there is a mismatch) and in the after-crash
+  health check. On the shop copy: 331,934 amounts, 0 mismatches, 0 fractions of a cent; total sales
+  5,020,330,079 cents = LKR 50,203,300.79, unchanged.
+- The offline Cashier Till copies only the columns it has, so a Main Till on 3.6 and a Cashier Till
+  still on 3.5 keep working during the changeover.
+- Research modules (Pack & Save thesis code) are untouched.
+- Stage 2 (later, after weeks of clean audits in real use): drop the decimal columns and read/write
+  cents directly.
+
 ## 3.5.0 (20 December 2026) - screens split into modules (no change in behaviour)
 
 - `gui/screens.py` (9,522 lines) is now split into `gui/views/`: `common.py` (imports, buttons, dropdowns,

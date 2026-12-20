@@ -21,7 +21,7 @@ CORE = (
     "expenses", "expiry", "import_products", "inventory", "labels", "ledger", "logsetup", "loyalty", "mobile_scan",
     "money", "netclient", "netserver", "notifications", "offers", "offline_sync", "permissions", "pos",
     "printing", "promotions_engine", "purchase_orders", "purchases", "receipts", "reports", "schema_shared", "schema_v3",
-    "settings_store", "staff", "stock_take", "suppliers", "tax", "till_config", "vouchers_print", "waste", "shelf", "stock_ext", "finance", "crm",
+    "settings_store", "staff", "stock_take", "suppliers", "tax", "till_config", "vouchers_print", "waste", "shelf", "stock_ext", "finance", "crm", "cents",
 )
 INTELLIGENCE = (
     "association", "calendar_sl", "clearance", "data_generator", "forecasting", "promotions", "rag_insights",

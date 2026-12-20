@@ -251,6 +251,6 @@ def voucher_liability_detail(conn) -> list[dict]:
     already paid to the shop)."""
     return [dict(r) for r in conn.execute(
         """SELECT COALESCE(company, CASE WHEN customer_id IS NULL THEN 'Gift / unnamed' ELSE 'Customer vouchers' END) holder,
-                  COALESCE(batch_ref,'-') batch, COUNT(*) vouchers, ROUND(SUM(balance),2) outstanding,
+                  COALESCE(batch_ref,'-') batch, COUNT(*) vouchers, ROUND((SUM(balance_cents)/100.0),2) outstanding,
                   MIN(expires_at) first_expiry
            FROM vouchers WHERE active=1 AND balance > 0 GROUP BY holder, batch ORDER BY outstanding DESC""")]

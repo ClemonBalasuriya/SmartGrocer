@@ -31,11 +31,11 @@ def _has_table(conn, name: str) -> bool:
 
 def sales_summary(conn, start: str, end: str) -> dict:
     """Net sales, transactions, average basket, refunds, COGS, gross profit, margin."""
-    gross_sales = _one(conn, "SELECT SUM(net_total) FROM invoices WHERE voided=0 AND datetime>=? AND datetime<?",
+    gross_sales = _one(conn, "SELECT (SUM(net_total_cents)/100.0) FROM invoices WHERE voided=0 AND datetime>=? AND datetime<?",
                        (start, end))
     transactions = _one(conn, "SELECT COUNT(*) FROM invoices WHERE voided=0 AND datetime>=? AND datetime<?",
                         (start, end))
-    refunds = _one(conn, "SELECT SUM(refund_amount) FROM returns WHERE returned_at>=? AND returned_at<?", (start, end))
+    refunds = _one(conn, "SELECT (SUM(refund_amount_cents)/100.0) FROM returns WHERE returned_at>=? AND returned_at<?", (start, end))
     cogs_sold = _one(
         conn,
         """SELECT SUM(ii.qty * COALESCE(b.cost_price, p.cost_price)) FROM invoice_items ii
@@ -66,7 +66,7 @@ def daily_series(conn, start: str, end: str) -> list[dict]:
     """Per day: net sales (before refunds) and gross profit, every day present (0 if no sales)."""
     rows = {r["d"]: r for r in _rows(
         conn,
-        """SELECT substr(i.datetime,1,10) d, SUM(ii.line_total) sales,
+        """SELECT substr(i.datetime,1,10) d, (SUM(ii.line_total_cents)/100.0) sales,
                   SUM(ii.line_total - ii.qty * COALESCE(b.cost_price, p.cost_price)) profit
            FROM invoices i JOIN invoice_items ii ON ii.invoice_id=i.id JOIN products p ON p.id=ii.product_id
            LEFT JOIN stock_batches b ON b.id=ii.batch_id
@@ -86,7 +86,7 @@ def daily_series(conn, start: str, end: str) -> list[dict]:
 def hourly_sales(conn, day: str) -> list[dict]:
     rows = {int(r["h"]): r["sales"] for r in _rows(
         conn,
-        """SELECT substr(datetime,12,2) h, SUM(net_total) sales FROM invoices
+        """SELECT substr(datetime,12,2) h, (SUM(net_total_cents)/100.0) sales FROM invoices
            WHERE voided=0 AND datetime>=? AND datetime<? GROUP BY h""",
         (day, (date.fromisoformat(day) + timedelta(days=1)).isoformat()),
     ) if r["h"]}
@@ -96,7 +96,7 @@ def hourly_sales(conn, day: str) -> list[dict]:
 def category_breakdown(conn, start: str, end: str) -> list[dict]:
     return _rows(
         conn,
-        """SELECT p.category, ROUND(SUM(ii.line_total),2) sales,
+        """SELECT p.category, ROUND((SUM(ii.line_total_cents)/100.0),2) sales,
                   ROUND(SUM(ii.line_total - ii.qty * COALESCE(b.cost_price, p.cost_price)),2) profit
            FROM invoices i JOIN invoice_items ii ON ii.invoice_id=i.id JOIN products p ON p.id=ii.product_id
            LEFT JOIN stock_batches b ON b.id=ii.batch_id
@@ -110,14 +110,14 @@ def payment_methods(conn, start: str, end: str) -> list[dict]:
     sales without payment rows fall back to the invoice's payment type)."""
     paid = _rows(
         conn,
-        """SELECT ip.method, ROUND(SUM(ip.amount),2) amount FROM invoice_payments ip
+        """SELECT ip.method, ROUND((SUM(ip.amount_cents)/100.0),2) amount FROM invoice_payments ip
            JOIN invoices i ON i.id=ip.invoice_id WHERE i.voided=0 AND i.datetime>=? AND i.datetime<?
            GROUP BY ip.method""",
         (start, end),
     )
     legacy = _rows(
         conn,
-        """SELECT payment_type method, ROUND(SUM(net_total),2) amount FROM invoices i
+        """SELECT payment_type method, ROUND((SUM(net_total_cents)/100.0),2) amount FROM invoices i
            WHERE voided=0 AND datetime>=? AND datetime<?
              AND NOT EXISTS (SELECT 1 FROM invoice_payments ip WHERE ip.invoice_id=i.id) GROUP BY payment_type""",
         (start, end),
@@ -132,7 +132,7 @@ def top_products(conn, start: str, end: str, limit: int = 15, by: str = "sales")
     order = {"sales": "sales", "profit": "profit", "qty": "qty"}[by]
     return _rows(
         conn,
-        f"""SELECT p.id, p.code, p.name_en name, p.category, ROUND(SUM(ii.qty),3) qty, ROUND(SUM(ii.line_total),2) sales,
+        f"""SELECT p.id, p.code, p.name_en name, p.category, ROUND(SUM(ii.qty),3) qty, ROUND((SUM(ii.line_total_cents)/100.0),2) sales,
                    ROUND(SUM(ii.line_total - ii.qty * COALESCE(b.cost_price, p.cost_price)),2) profit
             FROM invoices i JOIN invoice_items ii ON ii.invoice_id=i.id JOIN products p ON p.id=ii.product_id
             LEFT JOIN stock_batches b ON b.id=ii.batch_id
@@ -161,10 +161,10 @@ def cashier_performance(conn, start: str, end: str) -> list[dict]:
         conn,
         """SELECT s.id, s.name, s.role,
                   (SELECT COUNT(*) FROM invoices i WHERE i.staff_id=s.id AND i.voided=0 AND i.datetime>=? AND i.datetime<?) sales_count,
-                  (SELECT ROUND(COALESCE(SUM(net_total),0),2) FROM invoices i WHERE i.staff_id=s.id AND i.voided=0 AND i.datetime>=? AND i.datetime<?) sales,
-                  (SELECT ROUND(COALESCE(SUM(discount),0),2) FROM invoices i WHERE i.staff_id=s.id AND i.voided=0 AND i.datetime>=? AND i.datetime<?) discounts,
+                  (SELECT ROUND(COALESCE((SUM(net_total_cents)/100.0),0),2) FROM invoices i WHERE i.staff_id=s.id AND i.voided=0 AND i.datetime>=? AND i.datetime<?) sales,
+                  (SELECT ROUND(COALESCE((SUM(discount_cents)/100.0),0),2) FROM invoices i WHERE i.staff_id=s.id AND i.voided=0 AND i.datetime>=? AND i.datetime<?) discounts,
                   (SELECT COUNT(*) FROM invoices i WHERE i.staff_id=s.id AND i.voided=1 AND i.datetime>=? AND i.datetime<?) voided,
-                  (SELECT ROUND(COALESCE(SUM(variance),0),2) FROM cash_sessions c WHERE c.staff_id=s.id AND c.closed_at>=? AND c.closed_at<?) drawer_variance
+                  (SELECT ROUND(COALESCE((SUM(variance_cents)/100.0),0),2) FROM cash_sessions c WHERE c.staff_id=s.id AND c.closed_at>=? AND c.closed_at<?) drawer_variance
            FROM staff s ORDER BY sales DESC""",
         (start, end) * 5,
     )
@@ -230,7 +230,7 @@ def days_of_cover(conn, product_id: int, window_days: int = 30, as_of: date | No
 
 
 def waste_summary(conn, start: str, end: str) -> dict:
-    lost = _one(conn, "SELECT SUM(value_lost) FROM waste_events WHERE waste_date>=? AND waste_date<?", (start, end))
+    lost = _one(conn, "SELECT (SUM(value_lost_cents)/100.0) FROM waste_events WHERE waste_date>=? AND waste_date<?", (start, end))
     cogs = sales_summary(conn, start, end)["cogs"]
     return {"waste_value": m.money(lost), "waste_rate_pct": round(100 * lost / cogs, 2) if cogs else 0.0}
 
@@ -238,7 +238,7 @@ def waste_summary(conn, start: str, end: str) -> dict:
 def stock_take_variance(conn, limit: int = 10) -> list[dict]:
     return _rows(
         conn,
-        """SELECT t.id, t.category, t.finished_at, t.applied, ROUND(SUM(l.value_variance),2) variance_value
+        """SELECT t.id, t.category, t.finished_at, t.applied, ROUND((SUM(l.value_variance_cents)/100.0),2) variance_value
            FROM stock_takes t JOIN stock_take_lines l ON l.stock_take_id=t.id
            WHERE t.finished_at IS NOT NULL GROUP BY t.id ORDER BY t.finished_at DESC LIMIT ?""",
         (limit,),
@@ -285,7 +285,7 @@ def profit_and_loss(conn, start: str, end: str) -> dict:
     s = sales_summary(conn, start, end)
     exp_total, exp_rows = 0.0, []
     if _has_table(conn, "expenses"):
-        exp_rows = _rows(conn, """SELECT c.name category, ROUND(SUM(e.amount),2) amount FROM expenses e
+        exp_rows = _rows(conn, """SELECT c.name category, ROUND((SUM(e.amount_cents)/100.0),2) amount FROM expenses e
                                   JOIN expense_categories c ON c.id=e.category_id
                                   WHERE e.voided=0 AND e.expense_date>=? AND e.expense_date<?
                                   GROUP BY c.name ORDER BY amount DESC""", (start, end))

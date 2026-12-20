@@ -599,15 +599,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # SmartGrocer 3.0 additions (loyalty tiers, promotions, purchasing, roles...).
     from . import schema_v3
     schema_v3.apply(conn)
+    from . import cents   # 3.6: integer-cents twin of every money column, kept exact by triggers
+    cents.apply(conn)
 
 
-SCHEMA_VERSION = 6  # 1 = before Dec 2026; 2 = core-hardening; 3 = 3.0; 4 = 3.2; 5 = 3.3 pack prices; 6 = 3.4
+SCHEMA_VERSION = 7  # 1 = before Dec 2026; 2 = core-hardening; 3 = 3.0; 4 = 3.2; 5 = 3.3; 6 = 3.4; 7 = 3.6 cents
 _SCHEMA_NOTES = {
     2: "core-hardening: uuid, login lockout, hashed PINs",
     3: "3.0: loyalty/vouchers as tenders, cash movements, shifts, roles, promotions, purchase orders",
     4: "3.2: expiry sources and shelf life, offer experiments, customer erasure log",
     5: "3.3: price printed on each batch's packs, shelf-check signals from the till",
     6: "3.4: locations, reservations, consignment, settlements, closed periods, feedback, voucher approvals, task monitor",
+    7: "3.6: integer-cents twin column for every money column (kept exact by triggers); totals use cents",
 }
 
 

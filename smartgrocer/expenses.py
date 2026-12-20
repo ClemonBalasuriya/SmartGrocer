@@ -123,7 +123,7 @@ def list_expenses(conn, since: str, until: str, include_voided: bool = False) ->
 
 def total(conn, since: str, until: str) -> float:
     row = conn.execute(
-        "SELECT COALESCE(SUM(amount),0) v FROM expenses WHERE voided=0 AND expense_date >= ? AND expense_date < ?",
+        "SELECT COALESCE((SUM(amount_cents)/100.0),0) v FROM expenses WHERE voided=0 AND expense_date >= ? AND expense_date < ?",
         (since, until),
     ).fetchone()
     return m.money(row["v"])
@@ -131,7 +131,7 @@ def total(conn, since: str, until: str) -> float:
 
 def by_category(conn, since: str, until: str) -> list:
     return conn.execute(
-        """SELECT c.name category, ROUND(SUM(e.amount),2) amount, COUNT(*) n FROM expenses e
+        """SELECT c.name category, ROUND((SUM(e.amount_cents)/100.0),2) amount, COUNT(*) n FROM expenses e
            JOIN expense_categories c ON c.id=e.category_id
            WHERE e.voided=0 AND e.expense_date >= ? AND e.expense_date < ?
            GROUP BY c.name ORDER BY amount DESC""",
@@ -142,7 +142,7 @@ def by_category(conn, since: str, until: str) -> list:
 def drawer_cash_out_since(conn, since_iso_datetime: str) -> float:
     """Cash taken out of the till drawer for expenses since a moment (for cash_drawer.expected_cash)."""
     row = conn.execute(
-        "SELECT COALESCE(SUM(amount),0) v FROM expenses WHERE voided=0 AND paid_from='cash_drawer' AND created_at >= ?",
+        "SELECT COALESCE((SUM(amount_cents)/100.0),0) v FROM expenses WHERE voided=0 AND paid_from='cash_drawer' AND created_at >= ?",
         (since_iso_datetime,),
     ).fetchone()
     return m.money(row["v"])

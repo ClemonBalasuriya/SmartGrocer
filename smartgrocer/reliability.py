@@ -148,7 +148,12 @@ def health_check(conn) -> dict:
         out["ledger_differences"] = len(ledger.reconcile(conn))
     except Exception as e:  # noqa: BLE001
         out["ledger_differences"] = f"not checked ({e})"
-    out["ok"] = out["integrity"] == "ok" and out["ledger_differences"] in (0,)
+    try:   # 3.6
+        from . import cents
+        out["cents_mismatches"] = len(cents.audit(conn)["mismatches"])
+    except Exception as e:  # noqa: BLE001
+        out["cents_mismatches"] = f"not checked ({e})"
+    out["ok"] = out["integrity"] == "ok" and out["ledger_differences"] in (0,) and out["cents_mismatches"] in (0,)
     return out
 
 

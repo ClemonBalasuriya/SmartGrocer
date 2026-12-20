@@ -77,7 +77,7 @@ def _lkr(x) -> str:
 
 
 def _sales(conn, start: str, end: str) -> tuple[float, int]:
-    r = conn.execute("SELECT COALESCE(SUM(net_total),0), COUNT(*) FROM invoices WHERE voided=0 AND datetime >= ? "
+    r = conn.execute("SELECT COALESCE((SUM(net_total_cents)/100.0),0), COUNT(*) FROM invoices WHERE voided=0 AND datetime >= ? "
                      "AND datetime < ?", (start, end)).fetchone()
     return float(r[0]), int(r[1])
 
@@ -159,8 +159,8 @@ def answer(conn, question: str, as_of: date | None = None, *, purchase_list: lis
             text = (f"අඩු තොග ඇති භාණ්ඩ {len(low)}ක්: {listing}." if si else
                     f"{len(low)} item(s) at or below reorder level: {listing}.")
     elif intent == "owed":
-        r = conn.execute("SELECT COALESCE(SUM(credit_balance),0), COUNT(*) FROM customers WHERE credit_balance > 0.004").fetchone()
-        s = conn.execute("SELECT COALESCE(SUM(payable_balance),0) FROM suppliers WHERE payable_balance > 0.004").fetchone()[0]
+        r = conn.execute("SELECT COALESCE((SUM(credit_balance_cents)/100.0),0), COUNT(*) FROM customers WHERE credit_balance > 0.004").fetchone()
+        s = conn.execute("SELECT COALESCE((SUM(payable_balance_cents)/100.0),0) FROM suppliers WHERE payable_balance > 0.004").fetchone()[0]
         top = conn.execute("SELECT name, credit_balance FROM customers WHERE credit_balance > 0.004 "
                            "ORDER BY credit_balance DESC LIMIT 5").fetchall()
         who = ", ".join(f"{t['name']} ({_rs(t['credit_balance']) if si else _lkr(t['credit_balance'])})" for t in top)

@@ -41,7 +41,7 @@ def sales_by_product(conn, start, end) -> Report:
 def tenders(conn, start, end) -> Report:
     from .pos import PAYMENT_LABELS
     rows = [{"method": PAYMENT_LABELS.get(r[0], r[0]), "sales": r[1], "amount": m.money(r[2])} for r in conn.execute(
-        """SELECT ip.method, COUNT(DISTINCT i.id), SUM(ip.amount) FROM invoice_payments ip
+        """SELECT ip.method, COUNT(DISTINCT i.id), (SUM(ip.amount_cents)/100.0) FROM invoice_payments ip
            JOIN invoices i ON i.id = ip.invoice_id WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ?
            GROUP BY ip.method ORDER BY 3 DESC""", (start, end))]
     return "Payments by type", [("method", "Payment type", ""), ("sales", "Sales", "int"),
@@ -51,20 +51,20 @@ def tenders(conn, start, end) -> Report:
 def profit_and_loss(conn, start, end) -> Report:
     """Sales, cost of goods (from the batches each line was taken from),
     gross profit, expenses and net result for the period."""
-    sales = conn.execute("SELECT COALESCE(SUM(net_total),0) FROM invoices WHERE voided=0 AND datetime >= ? "
+    sales = conn.execute("SELECT COALESCE((SUM(net_total_cents)/100.0),0) FROM invoices WHERE voided=0 AND datetime >= ? "
                          "AND datetime < ?", (start, end)).fetchone()[0]
     cogs = conn.execute(
         """SELECT COALESCE(SUM(ii.qty * COALESCE(b.cost_price, p.cost_price)),0) FROM invoice_items ii
            JOIN invoices i ON i.id = ii.invoice_id JOIN products p ON p.id = ii.product_id
            LEFT JOIN stock_batches b ON b.id = ii.batch_id WHERE i.voided=0 AND i.datetime >= ? AND i.datetime < ?""",
         (start, end)).fetchone()[0]
-    refunds = conn.execute("SELECT COALESCE(SUM(amount),0) FROM credit_notes WHERE issued_at >= ? AND issued_at < ?",
+    refunds = conn.execute("SELECT COALESCE((SUM(amount_cents)/100.0),0) FROM credit_notes WHERE issued_at >= ? AND issued_at < ?",
                            (start, end)).fetchone()[0]
     expenses = 0.0
     by_cat = []
     if _has(conn, "expenses"):
         by_cat = conn.execute(
-            """SELECT COALESCE(c.name, 'Other'), SUM(e.amount) FROM expenses e
+            """SELECT COALESCE(c.name, 'Other'), (SUM(e.amount_cents)/100.0) FROM expenses e
                LEFT JOIN expense_categories c ON c.id = e.category_id
                WHERE e.voided=0 AND e.expense_date >= ? AND e.expense_date < ? GROUP BY 1 ORDER BY 2 DESC""",
             (start[:10], end[:10])).fetchall()
@@ -170,7 +170,7 @@ def personal_offers_report(conn, start, end) -> Report:
     for r in conn.execute("SELECT * FROM promotion_rules WHERE name LIKE 'Personal: %' AND created_at >= ? "
                           "AND created_at < ? ORDER BY id DESC", (start, end)):
         cfg = json.loads(r["config_json"])
-        used = conn.execute("SELECT COUNT(*), COALESCE(SUM(discount),0) FROM promotion_usage WHERE rule_id=? "
+        used = conn.execute("SELECT COUNT(*), COALESCE((SUM(discount_cents)/100.0),0) FROM promotion_usage WHERE rule_id=? "
                             "AND reversed=0", (r["id"],)).fetchone()
         rows.append({"offer": r["name"][len("Personal: "):], "segment": cfg.get("segment", ""),
                      "reason": cfg.get("reason", ""), "percent": cfg.get("percent"), "from": (r["starts_at"] or "")[:10],

@@ -1,9 +1,10 @@
 """
 SmartGrocer - one place for money and quantity rounding.
 
-Money and quantities are still stored as SQLite REAL in this version (a full
-integer-cents column migration is the next planned schema step - see
-docs/CHANGELOG.md). What this module guarantees in the meantime is that
+Since 3.6 every money column also has an exact INTEGER cents twin
+(net_total -> net_total_cents, kept in step by triggers - see cents.py) and
+totals are added up in cents. The decimal columns remain for now (stage 2
+of the migration removes them). What this module guarantees is that
 every amount the app WRITES is first rounded with decimal arithmetic, not
 binary floating point, so totals add up exactly to the cent, and that stock
 comparisons tolerate the tiny representation error a REAL column carries.

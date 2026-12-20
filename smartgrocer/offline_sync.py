@@ -542,7 +542,9 @@ class OfflineConnection:
                 rows = remote.execute(f"SELECT * FROM {table}").fetchall()
                 mconn.execute(f"DELETE FROM {table}")
                 if rows:
-                    cols = list(rows[0].keys())
+                    # only columns this till's copy has (a newer Main Till may have extra ones, e.g. 3.6 cents)
+                    mine = {r[1] for r in mconn.execute(f"PRAGMA table_info({table})")}
+                    cols = [c for c in rows[0].keys() if c in mine]
                     mconn.executemany(
                         f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                         [[r[c] for c in cols] for r in rows],
@@ -554,7 +556,8 @@ class OfflineConnection:
             latest = remote.execute("SELECT * FROM invoices ORDER BY id DESC LIMIT 1").fetchone()
             mconn.execute("DELETE FROM invoices")
             if latest is not None:
-                cols = list(latest.keys())
+                mine = {r[1] for r in mconn.execute("PRAGMA table_info(invoices)")}
+                cols = [c for c in latest.keys() if c in mine]
                 mconn.execute(
                     f"INSERT INTO invoices ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                     [latest[c] for c in cols],

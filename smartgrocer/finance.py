@@ -151,7 +151,7 @@ def set_supplier_invoice_amount(conn, purchase_id: int, amount: float) -> None:
 def till_takings(conn, method: str, start: str, end: str) -> float:
     """What the tills recorded for a payment method between two dates (inclusive)."""
     r = conn.execute(
-        """SELECT COALESCE(SUM(ip.amount),0) FROM invoice_payments ip JOIN invoices i ON i.id=ip.invoice_id
+        """SELECT COALESCE((SUM(ip.amount_cents)/100.0),0) FROM invoice_payments ip JOIN invoices i ON i.id=ip.invoice_id
            WHERE ip.method=? AND i.voided=0 AND date(i.datetime) BETWEEN ? AND ?""", (method, start, end)).fetchone()
     return m.money(r[0] or 0)
 
@@ -325,7 +325,7 @@ def sscl_estimate(conn, year: int, quarter: int) -> dict:
         (start.isoformat(), end.isoformat())).fetchone()[0])
     returns = 0.0
     try:
-        returns = float(conn.execute("SELECT COALESCE(SUM(refund_amount),0) FROM returns WHERE returned_at >= ? AND returned_at < ?",
+        returns = float(conn.execute("SELECT COALESCE((SUM(refund_amount_cents)/100.0),0) FROM returns WHERE returned_at >= ? AND returned_at < ?",
                                      (start.isoformat(), end.isoformat())).fetchone()[0])
     except Exception:
         pass

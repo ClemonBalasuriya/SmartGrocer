@@ -415,7 +415,7 @@ def restore_voucher_for_invoice(conn, invoice_id: int, fraction: float, reason: 
     for t in conn.execute(
             "SELECT * FROM voucher_transactions WHERE invoice_id=? AND entry_type='use'", (invoice_id,)).fetchall():
         done = conn.execute(
-            "SELECT COALESCE(SUM(amount),0) FROM voucher_transactions WHERE voucher_id=? AND invoice_id=? "
+            "SELECT COALESCE((SUM(amount_cents)/100.0),0) FROM voucher_transactions WHERE voucher_id=? AND invoice_id=? "
             "AND entry_type='restore'", (t["voucher_id"], invoice_id)).fetchone()[0] or 0
         remaining = money(t["amount"] - done)
         step = remaining if fraction >= 0.999999 else min(remaining, money(t["amount"] * fraction))
@@ -467,7 +467,7 @@ def list_vouchers(conn, active_only: bool = False, customer_id: int | None = Non
 def voucher_liability(conn) -> float:
     """Unspent balance on live, unexpired vouchers - money the shop owes."""
     row = conn.execute(
-        "SELECT COALESCE(SUM(balance),0) FROM vouchers WHERE active=1 AND voided_at IS NULL "
+        "SELECT COALESCE((SUM(balance_cents)/100.0),0) FROM vouchers WHERE active=1 AND voided_at IS NULL "
         "AND (expires_at IS NULL OR expires_at > ?)", (_now(),)).fetchone()
     return money(row[0] or 0)
 
@@ -532,7 +532,7 @@ def spend_12m(conn, customer_id: int, as_of: str | None = None) -> float:
     end = as_of or _now()
     start = (datetime.fromisoformat(end) - timedelta(days=365)).isoformat(timespec="seconds")
     row = conn.execute(
-        "SELECT COALESCE(SUM(net_total),0) FROM invoices WHERE customer_id=? AND voided=0 AND datetime >= ? "
+        "SELECT COALESCE((SUM(net_total_cents)/100.0),0) FROM invoices WHERE customer_id=? AND voided=0 AND datetime >= ? "
         "AND datetime <= ?", (customer_id, start, end)).fetchone()
     return money(row[0] or 0)
 

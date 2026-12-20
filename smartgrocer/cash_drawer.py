@@ -50,10 +50,10 @@ def _cash_refunds_since(conn, since: str, until: str | None) -> float:
     (a return on a credit/mixed sale went onto the customer's account)."""
     until = until or "9999"
     new = conn.execute(
-        "SELECT COALESCE(SUM(cash_refund),0) FROM credit_notes WHERE cash_refund IS NOT NULL "
+        "SELECT COALESCE((SUM(cash_refund_cents)/100.0),0) FROM credit_notes WHERE cash_refund IS NOT NULL "
         "AND issued_at >= ? AND issued_at < ?", (since, until)).fetchone()[0]
     old = conn.execute(
-        """SELECT COALESCE(SUM(r.refund_amount),0) FROM returns r
+        """SELECT COALESCE((SUM(r.refund_amount_cents)/100.0),0) FROM returns r
            JOIN invoices i ON i.id = r.invoice_id
            LEFT JOIN credit_notes cn ON cn.id = r.credit_note_id
            WHERE r.returned_at >= ? AND r.returned_at < ? AND cn.cash_refund IS NULL
@@ -65,7 +65,7 @@ def _cash_refunds_since(conn, since: str, until: str | None) -> float:
 def _cash_moves(conn, session_id: int, until: str | None = None) -> tuple[float, float]:
     try:
         rows = conn.execute(
-            "SELECT kind, COALESCE(SUM(amount),0) FROM cash_movements WHERE session_id=? AND created_at < ? "
+            "SELECT kind, COALESCE((SUM(amount_cents)/100.0),0) FROM cash_movements WHERE session_id=? AND created_at < ? "
             "GROUP BY kind", (session_id, until or "9999")).fetchall()
     except sqlite3.OperationalError:
         return 0.0, 0.0
@@ -77,13 +77,13 @@ def expected_cash(conn: sqlite3.Connection, session: sqlite3.Row, until: str | N
     since = session["opened_at"]
     end = until or "9999"
     cash_sales = conn.execute(
-        """SELECT COALESCE(SUM(ip.amount),0) v FROM invoice_payments ip
+        """SELECT COALESCE((SUM(ip.amount_cents)/100.0),0) v FROM invoice_payments ip
            JOIN invoices i ON i.id = ip.invoice_id
            WHERE ip.method='cash' AND i.voided=0 AND i.datetime >= ? AND i.datetime < ?""",
         (since, end),
     ).fetchone()["v"]
     cash_settlements = conn.execute(
-        "SELECT COALESCE(SUM(amount),0) v FROM credit_settlements WHERE method='cash' AND settled_at >= ? "
+        "SELECT COALESCE((SUM(amount_cents)/100.0),0) v FROM credit_settlements WHERE method='cash' AND settled_at >= ? "
         "AND settled_at < ?", (since, end),
     ).fetchone()["v"]
     cash_refunds = _cash_refunds_since(conn, since, until)
@@ -219,21 +219,21 @@ def session_report(conn, session_id: int | None = None) -> dict:
     since = session["opened_at"]
     until = session["closed_at"] or "9999"
     inv = conn.execute(
-        """SELECT COUNT(*) n, COALESCE(SUM(subtotal),0) gross, COALESCE(SUM(discount),0) disc,
-                  COALESCE(SUM(net_total),0) net FROM invoices WHERE voided=0 AND datetime >= ? AND datetime <= ?""",
+        """SELECT COUNT(*) n, COALESCE((SUM(subtotal_cents)/100.0),0) gross, COALESCE((SUM(discount_cents)/100.0),0) disc,
+                  COALESCE((SUM(net_total_cents)/100.0),0) net FROM invoices WHERE voided=0 AND datetime >= ? AND datetime <= ?""",
         (since, until)).fetchone()
     voids = conn.execute(
-        "SELECT COUNT(*) n, COALESCE(SUM(net_total),0) v FROM invoices WHERE voided=1 AND datetime >= ? "
+        "SELECT COUNT(*) n, COALESCE((SUM(net_total_cents)/100.0),0) v FROM invoices WHERE voided=1 AND datetime >= ? "
         "AND datetime <= ?", (since, until)).fetchone()
     tenders = conn.execute(
-        """SELECT ip.method, COALESCE(SUM(ip.amount),0) v FROM invoice_payments ip JOIN invoices i ON i.id = ip.invoice_id
+        """SELECT ip.method, COALESCE((SUM(ip.amount_cents)/100.0),0) v FROM invoice_payments ip JOIN invoices i ON i.id = ip.invoice_id
            WHERE i.voided=0 AND i.datetime >= ? AND i.datetime <= ? GROUP BY ip.method ORDER BY v DESC""",
         (since, until)).fetchall()
     returns = conn.execute(
-        "SELECT COUNT(*) n, COALESCE(SUM(amount),0) v FROM credit_notes WHERE issued_at >= ? AND issued_at <= ?",
+        "SELECT COUNT(*) n, COALESCE((SUM(amount_cents)/100.0),0) v FROM credit_notes WHERE issued_at >= ? AND issued_at <= ?",
         (since, until)).fetchone()
     by_cashier = conn.execute(
-        """SELECT COALESCE(s.name,'-') name, COUNT(*) n, COALESCE(SUM(i.net_total),0) v FROM invoices i
+        """SELECT COALESCE(s.name,'-') name, COUNT(*) n, COALESCE((SUM(i.net_total_cents)/100.0),0) v FROM invoices i
            LEFT JOIN staff s ON s.id = i.staff_id WHERE i.voided=0 AND i.datetime >= ? AND i.datetime <= ?
            GROUP BY i.staff_id ORDER BY v DESC""", (since, until)).fetchall()
     cash_in, cash_out = _cash_moves(conn, session["id"], None if not session["closed_at"] else until)

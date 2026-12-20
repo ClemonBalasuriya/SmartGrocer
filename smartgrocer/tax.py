@@ -219,7 +219,7 @@ def receipt_lines(conn, invoice_id: int, w: int = 40) -> list[str]:
     st = settings(conn)
     lines = []
     for r in conn.execute(
-        """SELECT tax_rate, ROUND(SUM(line_total),2) amount, ROUND(SUM(tax_amount),2) tax
+        """SELECT tax_rate, ROUND((SUM(line_total_cents)/100.0),2) amount, ROUND((SUM(tax_amount_cents)/100.0),2) tax
            FROM invoice_items WHERE invoice_id=? GROUP BY tax_rate ORDER BY tax_rate DESC""", (invoice_id,)):
         if r["tax"]:
             label = f"VAT {r['tax_rate']:g}% {'incl.' if inv['prices_include_vat'] else 'added'}"
@@ -234,13 +234,13 @@ def receipt_lines(conn, invoice_id: int, w: int = 40) -> list[str]:
 def tax_summary(conn, start: str, end: str) -> list[dict]:
     """VAT by rate for a period: taxable value (excluding VAT) and VAT, net of returns."""
     sold = conn.execute(
-        """SELECT ii.tax_rate rate, SUM(ii.line_total) gross, SUM(ii.tax_amount) tax, MAX(i.prices_include_vat) incl
+        """SELECT ii.tax_rate rate, (SUM(ii.line_total_cents)/100.0) gross, (SUM(ii.tax_amount_cents)/100.0) tax, MAX(i.prices_include_vat) incl
            FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
            WHERE i.voided=0 AND i.datetime>=? AND i.datetime<? GROUP BY ii.tax_rate""",
         (start, end),
     ).fetchall()
     returned = {r["rate"]: r for r in conn.execute(
-        """SELECT ii.tax_rate rate, SUM(r.refund_amount) refund,
+        """SELECT ii.tax_rate rate, (SUM(r.refund_amount_cents)/100.0) refund,
                   SUM(r.refund_amount * CASE WHEN ii.line_total > 0 THEN ii.tax_amount / ii.line_total ELSE 0 END) tax
            FROM returns r JOIN invoice_items ii ON ii.invoice_id=r.invoice_id AND ii.product_id=r.product_id
                 AND (ii.batch_id IS r.batch_id)

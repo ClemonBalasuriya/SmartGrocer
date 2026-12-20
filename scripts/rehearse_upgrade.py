@@ -48,6 +48,14 @@ def main(src: str) -> int:
         ledger_ok = not recon if isinstance(recon, (list, dict)) else bool(recon)
     except Exception as e:  # report, don't hide
         ledger_ok = f"error: {e}"
+    try:   # 3.6: every amount must equal its integer-cents twin
+        from smartgrocer import cents
+        ca = cents.audit(conn)
+        cents_line = (f"{ca['checked']} amounts, {len(ca['mismatches'])} cents mismatches, "
+                      f"{len(ca['sub_cent'])} with fractions of a cent")
+        cents_ok = ca["ok"]
+    except Exception as e:  # noqa: BLE001
+        cents_line, cents_ok = f"error: {e}", False
     conn.close()
     after = figures(tmp)
     bad = [k for k in before if k not in ("staff",) and before[k] != after[k]]
@@ -56,6 +64,9 @@ def main(src: str) -> int:
         flag = "  <-- CHANGED" if k in bad else ""
         print(f"  {k:<16} {before[k]!s:>16}  ->  {after[k]!s:<16}{flag}")
     print(f"  stock ledger reconciles: {ledger_ok}")
+    print(f"  integer cents: {cents_line}")
+    if not cents_ok:
+        bad.append("cents")
     print("RESULT:", "OK - safe to upgrade" if not bad else "STOP - figures changed, do not upgrade")
     return 1 if bad else 0
 

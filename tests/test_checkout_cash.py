@@ -68,7 +68,8 @@ def test_below_cost_only_warns_unless_the_shop_blocks_it():
 def test_customer_special_price_is_used():
     conn, rice, _ = _shop()
     cid = customers.add_customer(conn, "Hotel", "0772222222", "Galle", 0)
-    conn.execute("INSERT INTO customer_prices VALUES (?,?,?,datetime('now'))", (cid, rice, 235))
+    conn.execute("INSERT INTO customer_prices (customer_id, product_id, price, updated_at) VALUES (?,?,?,datetime('now'))",
+                 (cid, rice, 235))
     conn.commit()
     inv = pos.create_invoice(conn, 1, [pos.CartLine(rice, 2)], customer_id=cid)
     assert inv.net_total == 470.0

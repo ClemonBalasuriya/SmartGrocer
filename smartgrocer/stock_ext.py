@@ -222,7 +222,7 @@ def consignment_balance(conn, supplier_id: int | None = None) -> list[dict]:
     rows = conn.execute(sql, (supplier_id,) if supplier_id else ()).fetchall()
     out = []
     for r in rows:
-        paid = float(conn.execute("SELECT COALESCE(SUM(amount),0) FROM consignment_settlements WHERE supplier_id=?",
+        paid = float(conn.execute("SELECT COALESCE((SUM(amount_cents)/100.0),0) FROM consignment_settlements WHERE supplier_id=?",
                                   (r["supplier_id"],)).fetchone()[0])
         in_shop = float(conn.execute(
             "SELECT COALESCE(SUM(qty_remaining*cost_price),0) FROM stock_batches WHERE supplier_id=? "
