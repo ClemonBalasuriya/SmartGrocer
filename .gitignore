@@ -29,3 +29,10 @@ Thumbs.db
 # 3.7 cloud secrets
 cloud/.env
 cloud-data/
+
+# Local environment and editor settings (each developer's own)
+venv/
+.venv/
+.vscode/
+.pytest_cache/
+installer/Output/
