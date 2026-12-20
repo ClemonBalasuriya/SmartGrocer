@@ -127,6 +127,8 @@ class NetworkScreen(BaseScreen):
         from .. import screens_ext   # 3.4
         styled_button(research_row, "Background Jobs & Backup Check", lambda: screens_ext.open_jobs_dialog(self),
                       kind="secondary").pack(side="left", padx=4)
+        styled_button(research_row, "Research Results", lambda: screens_ext.open_research_results(self),
+                      kind="primary").pack(side="left", padx=4)
         # 3.7: cloud / branches, card terminal, self-checkout
         cloud_row = ctk.CTkFrame(body, fg_color="transparent")
         cloud_row.pack(fill="x", padx=12, pady=(8, 0))
@@ -442,6 +444,12 @@ def open_field_test_report(screen) -> None:
     except (OSError, ValueError, sqlite3.Error) as e:
         messagebox.showerror("Field test", str(e), parent=screen)
         return
+    try:   # 3.8: keep the result for Objective 6b in Research Results (only on the Main Till's own database)
+        if isinstance(screen.conn, sqlite3.Connection):
+            from ...intelligence import research_monitor
+            research_monitor.save_field_test(screen.conn, rep)
+    except Exception:  # noqa: BLE001
+        pass
     text = field_test.as_text(rep)
     show_text_report(screen, "Offline field test", text)
     path = filedialog.asksaveasfilename(parent=screen, title="Save the field test result (optional)",

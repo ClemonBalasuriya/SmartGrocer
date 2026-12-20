@@ -841,7 +841,12 @@ class SmartGrocerApp(ctk.CTk):
                 c = db.get_conn(db_path, check_same_thread=False)
                 try:
                     with reliability.track(c, "Research results refresh"):
-                        return analytics.refresh_if_stale(db_path)
+                        out = analytics.refresh_if_stale(db_path)
+                    from ..intelligence import research_monitor   # 3.8: objectives re-evaluated weekly
+                    if research_monitor.due(c):
+                        with reliability.track(c, "Research objectives (weekly)"):
+                            research_monitor.run(c)
+                    return out
                 finally:
                     c.close()
             screens.run_in_background(self, analytics_work, lambda _r: None, lambda _e: None)

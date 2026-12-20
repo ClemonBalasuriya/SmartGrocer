@@ -424,6 +424,16 @@ def jobs_report(conn, start, end) -> Report:
         ("runs", "Runs", "int"), ("failures", "Failures", "int"), ("last_error", "Last error", "")]), reliability.task_status(conn)
 
 
+def research_results_report(conn, start, end) -> Report:
+    from .intelligence import research_monitor
+    res = research_monitor.latest(conn) or research_monitor.run(conn, quick=True)
+    rows = [{"objective": o["objective"], "status": o["status"], "result": o["summary"], "needed": o.get("needs", "")}
+            for o in res["objectives"]]
+    return f"Research results from live data ({res['computed_at'][:16]})", [
+        ("objective", "Objective", ""), ("status", "Status", ""), ("result", "Result so far", ""),
+        ("needed", "Still needed", "")], rows
+
+
 def shift_report(conn, start, end) -> Report:
     rows = [dict(r) for r in conn.execute(
         """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
@@ -553,6 +563,7 @@ CATALOG = {
     "referrals": ("Referrals", referral_report, "reports.view"),
     "voucher_money": ("Voucher money held", voucher_money_report, "dashboard.finance"),
     "jobs": ("Background jobs", jobs_report, "reports.view"),
+    "research": ("Research results (all objectives, live data)", research_results_report, "reports.view"),
     "waste": ("Waste and write-offs", waste_report, "reports.view"),
     "batch_outcomes": ("Batch outcomes (research)", batch_outcomes_report, "reports.view"),
     "stockouts": ("Out-of-stock days and lost sales", stockout_report, "reports.view"),

@@ -727,3 +727,20 @@ def open_card_terminal_dialog(screen) -> None:
 def open_kiosk(screen) -> None:
     from .views.kiosk_screen import open_kiosk as _open
     _open(screen.app)
+
+
+# --------------------------------------------------------------------------- 3.8 research results
+
+def open_research_results(screen) -> None:
+    """All thesis objectives re-evaluated on the live shop data (weekly, or now)."""
+    from ..intelligence import research_monitor
+    conn = screen.conn
+    res = research_monitor.latest(conn)
+    if res is not None:
+        show_text_report(screen, "Research results", research_monitor.as_text(res))
+    if res is None or messagebox.askyesno(
+            "Research results", "Re-run every objective on the latest data now?\n(Takes a minute or two - the till "
+                                "keeps working.)"):
+        run_in_background(screen, lambda: _with_conn(screen, research_monitor.run),
+                          lambda r: show_text_report(screen, "Research results", research_monitor.as_text(r)),
+                          lambda e: messagebox.showerror("Research results", str(e)))

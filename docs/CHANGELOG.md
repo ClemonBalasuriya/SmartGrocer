@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.8.0 (20 December 2026) - research objectives evaluated automatically from live sales
+
+- `intelligence/research_monitor.py`: every week (and on "Run now") each thesis objective is re-evaluated
+  on the live shop data with the unchanged research models: Objective 1 forecast accuracy (rolling-origin
+  nRMSE of every model on the top sellers vs Seasonal Naive), Objective 2 urgency score vs expiry-only on
+  real batches (AUC + permutation test), Objective 3 association rules, Objective 4 measured promotion
+  uplift and offer tests with control groups, Objective 6b the saved field-test result. Each shows its
+  status (result / collecting data / pending), the result so far and what is still needed.
+- Network -> Research -> Research Results; Reports -> "Research results" (Excel/PDF export); weekly job in
+  Background Jobs. The field-test report now saves its result for Objective 6b.
+- Objective 2 evaluation moved into the package (`intelligence/research_eval.py`); the command-line script
+  still works.
+- On the shop copy: Objective 1 - Holt-Winters chosen for 11 of 12 top sellers, beating Seasonal Naive on
+  11/12 (median nRMSE 0.545 vs 0.699); Objective 3 - 18 rules; Objectives 2 and 4 collecting data.
+
 ## 3.7.0 (20 December 2026) - cloud, branches, owner app, subscriptions, card terminal, self-checkout
 
 - **SmartGrocer Cloud** (`smartgrocer_cloud/`, runs on any server with Docker; `cloud/docker-compose.yml`

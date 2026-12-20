@@ -28,6 +28,7 @@ INTELLIGENCE = (
     "intelligence.segments", "intelligence.personal_offers", "intelligence.anomalies",
     "intelligence.supplier_prices", "intelligence.availability", "intelligence.experiments",
     "intelligence.insights_ext", "intelligence.assistant",
+    "intelligence.research_eval", "intelligence.research_monitor",
 )
 MANAGEMENT = (
     "dashboard", "api", "report_catalog", "exports", "backup_tool", "ramis", "updates", "research_export", "field_test", "reliability", "cloud_sync",
