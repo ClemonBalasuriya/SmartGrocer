@@ -5277,8 +5277,9 @@ class CustomersScreen(BaseScreen):
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
         self.tree = make_treeview(
-            tree_frame, ["Name", "Phone", "Tier", "Points", "Credit Limit", "Balance Owed", "Available Credit"],
-            {"Name": 200, "Phone": 120, "Tier": 80, "Points": 80, "Credit Limit": 100,
+            tree_frame, ["Name", "Phone", "Segment", "Tier", "Points", "Credit Limit", "Balance Owed",
+                         "Available Credit"],
+            {"Name": 200, "Phone": 120, "Segment": 100, "Tier": 80, "Points": 80, "Credit Limit": 100,
              "Balance Owed": 100, "Available Credit": 120},
         )
         self.tree.master_frame.pack(fill="both", expand=True)
@@ -5317,12 +5318,18 @@ class CustomersScreen(BaseScreen):
         self.issue_voucher_btn.configure(state="normal" if is_admin else "disabled")
         self.void_voucher_btn.configure(state="normal" if is_admin else "disabled")
         tree_clear(self.tree)
+        try:  # 3.1 customer segments (intelligence layer); the list still shows without them
+            from ..intelligence import segments as segments_module
+            seg_map = {r["customer_id"]: r["segment"] for r in segments_module.segment_customers(self.conn)}
+        except Exception:
+            seg_map = {}
         for c in customers_module.list_customers(self.conn):
             available = round(c["credit_limit"] - c["credit_balance"], 2)
             tag = "overdue" if c["credit_limit"] > 0 and c["credit_balance"] >= c["credit_limit"] else None
             tree_insert(
                 self.tree,
-                (c["name"], c["phone"] or "", (c["tier"] or "").capitalize() if "tier" in c.keys() else "",
+                (c["name"], c["phone"] or "", seg_map.get(c["id"], ""),
+                 (c["tier"] or "").capitalize() if "tier" in c.keys() else "",
                  f"{loyalty_module.balance(self.conn, c['id']):,}", f"{c['credit_limit']:,.2f}",
                  f"{c['credit_balance']:,.2f}", f"{available:,.2f}"),
                 tag=tag, iid=str(c["id"]),
@@ -8121,6 +8128,10 @@ class LoyaltyScreen(BaseScreen):
         styled_button(top, "Points → Voucher", self.points_to_voucher, kind="secondary").pack(side="left", padx=6)
         styled_button(top, "Voucher → Points", self.voucher_to_points, kind="secondary").pack(side="left")
         styled_button(top, "Print Selected Voucher", self.print_voucher, kind="secondary").pack(side="left", padx=6)
+        row2 = ctk.CTkFrame(self, fg_color="transparent")
+        row2.pack(fill="x", padx=12, pady=(6, 0))
+        styled_button(row2, "Customer Segments", self.show_segments, kind="secondary").pack(side="left")
+        styled_button(row2, "Personal Offers", self.personal_offers, kind="primary").pack(side="left", padx=6)
         self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
         self.summary.pack(anchor="w", padx=12, pady=(8, 0))
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -8232,6 +8243,43 @@ class LoyaltyScreen(BaseScreen):
             return
         messagebox.showinfo("Points", f"{pts:,} points added to {c['name']}.", parent=self)
         self.refresh()
+
+    def show_segments(self):
+        from ..intelligence import segments as seg
+        summary = seg.segment_summary(self.conn)
+        lines = [f"{'Segment':<14}{'Customers':>10}{'Spend 12m':>14}   What to do", "-" * 72]
+        lines += [f"{r['segment']:<14}{r['customers']:>10}{r['spend_12m']:>14,.0f}   {r['help']}" for r in summary]
+        lines += ["", "AT RISK - win them back:"]
+        lines += [f"  {r['name'][:24]:<26}{r['phone'] or '':<14}{r['why']}"
+                  for r in seg.segment_customers(self.conn) if r["segment"] == "At risk"][:30]
+        show_text_report(self, "Customer segments", "\n".join(lines))
+
+    def personal_offers(self):
+        if not self._allowed():
+            return
+        from ..intelligence import personal_offers as po
+        props = po.propose(self.conn)
+        auto = settings_store.get(self.conn, "personal_offers_auto", "0") == "1"
+        live = len(po.live_offers(self.conn))
+        if not props:
+            msg = f"No new offers to make right now ({live} still live)."
+        else:
+            msg = "\n".join(f"{p['customer'][:20]} ({p['segment']}): {p['percent']}% off {p['product'][:22]} - {p['reason']}"
+                            for p in props[:15]) + (f"\n... and {len(props) - 15} more" if len(props) > 15 else "")
+        msg += (f"\n\nAutomatic weekly offers are {'ON' if auto else 'OFF'}. {live} offer(s) live now.")
+        if props and messagebox.askyesno("Personal offers",
+                                         msg + f"\n\nCreate these {len(props)} offers now (valid {po.DAYS_VALID} days, "
+                                         "one use each)?", parent=self):
+            n = po.create_offers(self.conn, props, created_by=self.app.current_staff_id)
+            messagebox.showinfo("Personal offers", f"{n} offer(s) created. The till applies them when the customer "
+                                "is chosen, and their receipt reminds them.", parent=self)
+        elif not props:
+            messagebox.showinfo("Personal offers", msg, parent=self)
+        if messagebox.askyesno("Automatic offers", f"Make offers automatically once a week?\n(now: {'ON' if auto else 'OFF'})",
+                               parent=self):
+            settings_store.set(self.conn, "personal_offers_auto", "1")
+        else:
+            settings_store.set(self.conn, "personal_offers_auto", "0")
 
     def print_voucher(self):
         sel = self.tree.selection()
@@ -8397,6 +8445,7 @@ class PurchaseOrdersScreen(BaseScreen):
                                  ("Approve", self.approve, "secondary"),
                                  ("Receive Delivery", self.receive, "success"),
                                  ("Print / View", self.view, "secondary"),
+                                 ("Supplier Prices", self.supplier_prices, "secondary"),
                                  ("Cancel Order", self.cancel, "danger")):
             styled_button(top, label, cmd, kind=kind).pack(side="left", padx=(0, 6))
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -8485,6 +8534,17 @@ class PurchaseOrdersScreen(BaseScreen):
         po = self._selected()
         if po:
             show_text_report(self, "Purchase order", purchase_orders.po_text(self.conn, po))
+
+    def supplier_prices(self):
+        from ..intelligence import supplier_prices as sp
+        save = sp.savings_opportunities(self.conn)
+        lines = ["CHEAPER ELSEWHERE (last bought from a dearer supplier)", "-" * 70]
+        lines += [f"{r['name'][:24]:<26}{r['bought_from'][:14]:<16}{r['paid']:>9,.2f} -> {r['cheapest'][:14]:<15}"
+                  f"{r['cheapest_cost']:>9,.2f}" for r in save] or ["  Nothing - you buy from the cheapest supplier."]
+        lines += ["", "ALL PRICES (last 12 months)", "-" * 70]
+        lines += [f"{r['name_en'][:24]:<26}{r['supplier'][:16]:<18}{r['last_cost']:>9,.2f}  {r['cheapest'] and 'cheapest' or '+' + str(r['above_cheapest_pct']) + '%'}"
+                  for r in sp.comparison(self.conn)]
+        show_text_report(self, "Supplier price comparison", "\n".join(lines))
 
     def receive(self):
         staff_id, po = self._staff(), self._selected()

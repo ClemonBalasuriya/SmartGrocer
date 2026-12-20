@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.1.0 (20 December 2026) - the missing and partial parts
+
+- **Customer segments** (`intelligence/segments.py`): High value, Regular, New, Occasional, At
+  risk, Inactive and No purchases, from recency, visit count and spend over 12 months, each with the
+  reason. Shown as a column on the Customers screen, on the Loyalty screen and on the dashboard's
+  Loyalty page, with a report.
+- **Automatic personal offers** (`intelligence/personal_offers.py`): one offer per customer, chosen
+  from their segment and their own buying. At-risk customers get a come-back offer on their favourite
+  item; regular and high-value customers get an item often bought with their favourite (from the
+  research bundles or same-bill counts). Saved as a one-use promotion rule that only that customer
+  can use, valid 14 days, applied by the till and printed on their receipt. Preview and create
+  from Loyalty → Personal Offers; optional automatic weekly run (off by default). Results report.
+- **Unusual-sales alerts** (`intelligence/anomalies.py`): product spikes today, a daily seller that
+  sold nothing yesterday, the shop's day 40% below or 60% above the same weekday, and a cashier with
+  3+ voids or discounts over 10% today. Shown in the dashboard's alert bell, with a report.
+- **Supplier price comparison** (`intelligence/supplier_prices.py`): each supplier's last and average
+  price per item, the cheapest supplier, % above cheapest, and "cheaper elsewhere" savings. Shown on
+  Purchase Orders → Supplier Prices and the dashboard's Purchasing page, with a report. The reorder
+  report now names the cheapest supplier.
+- **Three layers** (core / intelligence / management): `smartgrocer/layers.py`, the
+  `smartgrocer.core`, `.intelligence` and `.management` packages, `docs/ARCHITECTURE.md`, and
+  `tests/test_architecture.py`. Fixed the one real break the test found: `db.py` imported the
+  dashboard and RAMIS code to create their tables; those definitions now live in core
+  (`schema_shared.py`).
+- Reports: 17 → 21 (supplier prices, customer segments, personal offers, unusual sales).
+
 ## 3.0.0 (December 2026, branch `core-hardening`) - the feature build
 
 Schema version 3 (`smartgrocer/schema_v3.py`): additions only - new tables and new columns,

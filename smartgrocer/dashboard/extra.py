@@ -49,6 +49,9 @@ def alerts(conn) -> list[dict]:
             n = conn.execute("SELECT COUNT(*) FROM login_events WHERE success=0 AND at>=?", (since,)).fetchone()[0]
             if n >= 5:
                 add("warn", f"{n} wrong PIN attempts in the last 24 hours", "/staff")
+        from ..intelligence import anomalies   # 3.1 unusual sales
+        for f in anomalies.find(conn)[:6]:
+            add(f["level"], f"{f['kind']}: {f['subject']} - {f['seen']} (normal {f['normal']})", "/reports")
     except Exception:  # an alert must never break a page
         pass
     out.sort(key=lambda a: 0 if a["level"] == "bad" else 1)
@@ -85,7 +88,11 @@ def loyalty_page(conn, start: str, end: str) -> dict:
     days = [(today + timedelta(days=k)).strftime("%m-%d") for k in range(7)]
     birthdays = [dict(r) for r in conn.execute("SELECT name, phone, birthday FROM customers WHERE birthday IS NOT NULL")
                  if (r["birthday"] or "")[-5:] in days]
-    return {"enabled": bool(cfg["loyalty_enabled"]), "tiers": tiers, "points_out": int(max(pts, 0)),
+    from ..intelligence import personal_offers, segments
+    seg_summary = segments.segment_summary(conn)
+    offers = personal_offers.live_offers(conn)
+    return {"segments": seg_summary, "live_offers": len(offers),
+            "enabled": bool(cfg["loyalty_enabled"]), "tiers": tiers, "points_out": int(max(pts, 0)),
             "points_liability": points_liability, "voucher_liability": loyalty.voucher_liability(conn),
             "earned": int(earned), "redeemed": int(redeemed), "top": top, "birthdays": birthdays,
             "member_share": round(100 * member_sales[0] / member_sales[1], 1) if member_sales[1] else 0.0}
@@ -94,5 +101,7 @@ def loyalty_page(conn, start: str, end: str) -> dict:
 def purchasing_page(conn) -> dict:
     from .. import catalog_ext, purchase_orders
     open_pos = [dict(r) for r in purchase_orders.list_pos(conn) if r["status"] in ("draft", "approved", "partial")]
-    return {"open_pos": open_pos, "reorder": catalog_ext.reorder_suggestions(conn)[:50],
+    from ..intelligence import supplier_prices
+    return {"savings": supplier_prices.savings_opportunities(conn)[:30],
+            "open_pos": open_pos, "reorder": catalog_ext.reorder_suggestions(conn)[:50],
             "requests": [dict(r) for r in catalog_ext.pending_adjustments(conn)]}

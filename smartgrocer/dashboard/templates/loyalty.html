@@ -8,6 +8,8 @@
 <div class="card"><div class="k">Points owed</div><div class="v warn">{{ money(L.points_liability) }}</div><div class="n">{{ "{:,}".format(L.points_out) }} unspent points, at redemption value</div></div>
 <div class="card"><div class="k">Vouchers owed</div><div class="v warn">{{ money(L.voucher_liability) }}</div><div class="n">live voucher balances</div></div>
 </div>
+<section><h2>Customer segments</h2><p class="note">From how recently, how often and how much each customer buys (last 12 months). {{ L.live_offers }} personal offer(s) live now.</p>{{ table(L.segments, [('segment','Segment',''),('customers','Customers','num'),('spend_12m','Spend (12 m)','money'),('help','What to do','')], 'No customers yet.') }}
+<p><a class="btn light" href="/reports/segments.xlsx">Customer list by segment (Excel)</a> <a class="btn light" href="/reports/personal_offers.xlsx?start={{ start }}&end={{ end_incl }}">Personal offers (Excel)</a></p></section>
 <section><h2>Top customers</h2>{{ table(L.top, [('name','Customer',''),('tier','Tier',''),('visits','Visits','num'),('spend','Spend','money')], 'No member sales in this period.') }}</section>
 <section><h2>Birthdays in the next 7 days</h2>{{ table(L.birthdays, [('name','Customer',''),('phone','Phone',''),('birthday','Birthday','')], 'No birthdays this week.') }}</section>
 <p><a class="btn" href="/reports/loyalty.xlsx?start={{ start }}&end={{ end_incl }}">Points report (Excel)</a> <a class="btn light" href="/reports/vouchers.pdf">Vouchers (PDF)</a></p>

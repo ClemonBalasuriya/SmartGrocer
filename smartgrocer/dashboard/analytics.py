@@ -19,17 +19,7 @@ import json
 import traceback
 from datetime import date, datetime, timedelta
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS analytics_cache (
-    kind          TEXT PRIMARY KEY,
-    payload_json  TEXT NOT NULL,
-    computed_at   TEXT NOT NULL,
-    data_from     TEXT,
-    data_to       TEXT,
-    seconds       REAL,
-    error         TEXT
-);
-"""
+from ..schema_shared import ANALYTICS_SCHEMA as SCHEMA  # one copy, created by core at start-up
 
 # Fast results first, so the Insights page fills in within seconds of a
 # refresh; the two that fit a forecasting model per product (SARIMA when

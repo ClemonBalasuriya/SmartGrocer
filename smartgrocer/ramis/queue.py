@@ -17,23 +17,7 @@ from datetime import datetime, timedelta
 from .. import tax as tax_module
 from .adapter import RamisAdapter
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS ramis_submissions (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_type      TEXT NOT NULL,          -- invoice | credit_note | debit_note
-    doc_id        INTEGER NOT NULL,
-    doc_uuid      TEXT NOT NULL UNIQUE,
-    status        TEXT NOT NULL DEFAULT 'pending',
-    attempts      INTEGER NOT NULL DEFAULT 0,
-    next_try_at   TEXT,
-    last_error    TEXT,
-    reference     TEXT,
-    queued_at     TEXT NOT NULL,
-    submitted_at  TEXT,
-    payload_json  TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_ramis_status ON ramis_submissions(status, next_try_at);
-"""
+from ..schema_shared import RAMIS_SCHEMA as SCHEMA  # one copy, created by core at start-up
 
 MAX_BACKOFF_MINUTES = 240
 

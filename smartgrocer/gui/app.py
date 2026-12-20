@@ -771,6 +771,8 @@ class SmartGrocerApp(ctk.CTk):
                 c = db.get_conn(db_path, check_same_thread=False)
                 try:
                     loyalty.refresh_tiers(c)
+                    from ..intelligence import personal_offers   # 3.1: only if the Owner switched it on
+                    personal_offers.auto_generate_if_due(c)
                     return loyalty.birthday_rewards(c)
                 finally:
                     c.close()

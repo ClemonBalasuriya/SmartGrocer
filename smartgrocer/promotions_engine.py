@@ -180,6 +180,9 @@ def _uses(conn, rule_id: int, customer_id: int | None = None) -> int:
 def _eligible(conn, rule, customer_id, tier) -> bool:
     if rule["customer_only"] and customer_id is None:
         return False
+    only_for = json.loads(rule["config_json"]).get("customers")
+    if only_for and customer_id not in only_for:       # personal offer for someone else (3.1)
+        return False
     if rule["min_tier"] and TIER_ORDER.get(tier, 0) < TIER_ORDER.get(rule["min_tier"], 0):
         return False
     if rule["max_uses_total"] is not None and _uses(conn, rule["id"]) >= rule["max_uses_total"]:
@@ -283,6 +286,28 @@ def evaluate(conn, lines: list[Line], *, customer_id: int | None = None, tier: s
         if got > 0:
             applied.append(Applied(rule["id"], rule["name"], got))
     return applied
+
+
+PERSONAL_PREFIX = "Personal: "
+
+
+def personal_rules_for(conn, customer_id: int) -> list:
+    """Live personal offers (3.1, made by intelligence/personal_offers.py)
+    that this customer can still use - for the receipt and the till."""
+    from datetime import date as _date
+    out = []
+    try:
+        rows = conn.execute(
+            "SELECT * FROM promotion_rules WHERE active=1 AND name LIKE ? AND (ends_at IS NULL OR ends_at >= ?) "
+            "ORDER BY id DESC", (PERSONAL_PREFIX + "%", _date.today().isoformat())).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    for r in rows:
+        cfg = json.loads(r["config_json"])
+        if customer_id in (cfg.get("customers") or []) and (
+                not r["max_uses_total"] or _uses(conn, r["id"]) < r["max_uses_total"]):
+            out.append(r)
+    return out
 
 
 def record_usage(conn, invoice_id: int, customer_id: int | None, applied: list[Applied]) -> None:

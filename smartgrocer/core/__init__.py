@@ -1,0 +1,16 @@
+"""SmartGrocer core layer - see smartgrocer/layers.py and docs/ARCHITECTURE.md.
+
+Modules are loaded on first use: `from smartgrocer.core import <name>`."""
+
+import importlib
+
+from ..layers import CORE as _MODULES
+
+__all__ = [m.split(".")[-1] for m in _MODULES]
+
+
+def __getattr__(name):
+    for m in _MODULES:
+        if m.split(".")[-1] == name:
+            return importlib.import_module(f"smartgrocer.{m}")
+    raise AttributeError(name)

@@ -550,8 +550,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     from . import expenses, purchases
     expenses.ensure_schema(conn)
     purchases.ensure_schema(conn)
-    from .dashboard import analytics
-    analytics.ensure_schema(conn)
+    from . import schema_shared
+    schema_shared.apply(conn)  # analytics cache + RAMIS queue tables (3.1: no import of those layers)
     # Phase 12 groundwork - one business, one branch today; every sale also
     # records which till (terminal) rang it up. Ready for multi-branch later.
     conn.executescript("""
@@ -574,8 +574,6 @@ def _migrate(conn: sqlite3.Connection) -> None:
     # Phase 9 - VAT (off by default) and the RAMIS submission queue.
     from . import tax
     tax.ensure_schema(conn)
-    from .ramis import queue as ramis_queue
-    ramis_queue.ensure_schema(conn)
     settings_cols = {r["name"] for r in conn.execute("PRAGMA table_info(shop_settings)")}
     settings_columns = {
         "loyalty_enabled": "INTEGER NOT NULL DEFAULT 0",

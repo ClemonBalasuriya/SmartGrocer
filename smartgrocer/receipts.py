@@ -81,9 +81,29 @@ def build_receipt_text(conn: sqlite3.Connection, invoice_id: int, *, duplicate: 
         lines.append("-" * w)
         lines.extend(tax_lines)
     lines.extend(_loyalty_lines(conn, inv, w))
+    if inv["customer_id"] is not None:  # 3.1: personal offers, with or without points
+        try:
+            offers = _personal_offer_lines(conn, inv["customer_id"], w)
+            lines.extend(["-" * w] + offers if offers else [])
+        except Exception:
+            pass
     lines.append("=" * w)
     lines.append(shop["receipt_footer"][:w].center(w))
     return "\n".join(lines)
+
+
+def _personal_offer_lines(conn, customer_id, w: int) -> list[str]:
+    """3.1: remind the customer of a personal offer waiting for them."""
+    import json
+    from . import promotions_engine
+    lines = []
+    for r in promotions_engine.personal_rules_for(conn, customer_id)[:2]:
+        cfg = json.loads(r["config_json"])
+        pid = (cfg.get("products") or [None])[0]
+        p = conn.execute("SELECT name_en FROM products WHERE id=?", (pid,)).fetchone() if pid else None
+        if p:
+            lines += [f"Your offer: {cfg.get('percent', 0):g}% off {p[0]}"[:w], f"  until {(r['ends_at'] or '')[:10]}"]
+    return lines
 
 
 def _loyalty_lines(conn, inv, w: int) -> list[str]:
@@ -96,8 +116,9 @@ def _loyalty_lines(conn, inv, w: int) -> list[str]:
         earned = conn.execute(
             "SELECT COALESCE(SUM(points),0) FROM loyalty_ledger WHERE invoice_id=? AND entry_type='earn'",
             (inv["id"],)).fetchone()[0]
-        return ["-" * w, f"{'Points earned':<28}{int(earned):>10,}",
-                f"{'Points balance':<28}{loyalty.balance(conn, inv['customer_id']):>10,}"]
+        out = ["-" * w, f"{'Points earned':<28}{int(earned):>10,}",
+               f"{'Points balance':<28}{loyalty.balance(conn, inv['customer_id']):>10,}"]
+        return out
     except Exception:
         return []
 

@@ -143,9 +143,56 @@ def ageing_report(conn, start, end) -> Report:
 
 def reorder_report(conn, start, end) -> Report:
     from . import catalog_ext
+    from .intelligence import supplier_prices
+    rows = catalog_ext.reorder_suggestions(conn)
+    for r in rows:   # 3.1: who sold it cheapest lately
+        best = supplier_prices.cheapest_supplier(conn, r["product_id"])
+        r["cheapest_supplier"] = best["supplier"] if best else ""
+        r["cheapest_cost"] = best["last_cost"] if best else None
     return "Reorder list", [("code", "Code", ""), ("name", "Item", ""), ("stock", "Stock", "num"),
                             ("reorder_level", "Reorder at", "num"), ("suggested_qty", "Order", "num"),
-                            ("est_cost", "Est. cost", "money")], catalog_ext.reorder_suggestions(conn)
+                            ("est_cost", "Est. cost", "money"), ("cheapest_supplier", "Cheapest supplier", ""),
+                            ("cheapest_cost", "Their price", "money")], rows
+
+
+def segments_report(conn, start, end) -> Report:
+    from .intelligence import segments
+    rows = segments.segment_customers(conn, as_of=(end[:10] if end else None))
+    return "Customer segments", [("segment", "Segment", ""), ("name", "Customer", ""), ("phone", "Phone", ""),
+                                 ("tier", "Tier", ""), ("visits_12m", "Visits (12 m)", "int"),
+                                 ("spend_12m", "Spend (12 m)", "money"), ("avg_basket", "Avg basket", "money"),
+                                 ("last_visit", "Last visit", ""), ("why", "Why", "")], rows
+
+
+def personal_offers_report(conn, start, end) -> Report:
+    import json
+    rows = []
+    for r in conn.execute("SELECT * FROM promotion_rules WHERE name LIKE 'Personal: %' AND created_at >= ? "
+                          "AND created_at < ? ORDER BY id DESC", (start, end)):
+        cfg = json.loads(r["config_json"])
+        used = conn.execute("SELECT COUNT(*), COALESCE(SUM(discount),0) FROM promotion_usage WHERE rule_id=? "
+                            "AND reversed=0", (r["id"],)).fetchone()
+        rows.append({"offer": r["name"][len("Personal: "):], "segment": cfg.get("segment", ""),
+                     "reason": cfg.get("reason", ""), "percent": cfg.get("percent"), "from": (r["starts_at"] or "")[:10],
+                     "to": (r["ends_at"] or "")[:10], "used": "yes" if used[0] else "no", "discount": used[1]})
+    return "Personal offers", [("offer", "Offer", ""), ("segment", "Segment", ""), ("reason", "Why", ""),
+                               ("percent", "% off", "num"), ("from", "From", ""), ("to", "To", ""),
+                               ("used", "Used", ""), ("discount", "Discount", "money")], rows
+
+
+def unusual_sales_report(conn, start, end) -> Report:
+    from .intelligence import anomalies
+    return "Unusual sales today", [("kind", "What", ""), ("subject", "Item / who", ""), ("seen", "Seen", ""),
+                                   ("normal", "Normal", ""), ("detail", "Detail", "")], anomalies.find(conn)
+
+
+def supplier_prices_report(conn, start, end) -> Report:
+    from .intelligence import supplier_prices
+    return "Supplier price comparison", [("name_en", "Item", ""), ("supplier", "Supplier", ""),
+                                         ("last_cost", "Last price", "money"), ("avg_cost", "Average", "money"),
+                                         ("n", "Deliveries", "int"), ("last_date", "Last bought", ""),
+                                         ("cheapest", "Cheapest", ""), ("above_cheapest_pct", "% above cheapest", "num")
+                                         ], supplier_prices.comparison(conn)
 
 
 def shift_report(conn, start, end) -> Report:
@@ -252,6 +299,10 @@ CATALOG = {
     "reorder": ("Reorder list", reorder_report, "reports.view"),
     "price_changes": ("Price changes", price_change_report, "reports.view"),
     "purchase_orders": ("Purchase orders", purchase_order_report, "reports.view"),
+    "supplier_prices": ("Supplier price comparison", supplier_prices_report, "reports.view"),
+    "segments": ("Customer segments", segments_report, "reports.view"),
+    "personal_offers": ("Personal offers", personal_offers_report, "reports.view"),
+    "unusual_sales": ("Unusual sales today", unusual_sales_report, "reports.view"),
     "forecast": ("Demand forecast", forecast_report, "reports.view"),
     "audit": ("Activity log", audit_report, "audit.view"),
 }

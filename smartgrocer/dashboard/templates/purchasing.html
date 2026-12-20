@@ -9,6 +9,8 @@
 <section><h2>Open purchase orders</h2>{{ table(P.open_pos, [('po_no','PO',''),('supplier_name','Supplier',''),('created_at','Created',''),('status','Status',''),('total','Total','money')], 'No open orders.') }}</section>
 <section><h2>Reorder list</h2>{{ table(P.reorder, [('code','Code',''),('name','Item',''),('stock','Stock','num'),('reorder_level','Reorder at','num'),('suggested_qty','Order','num'),('est_cost','Est. cost','money')], 'Nothing needs reordering.') }}
 <p><a class="btn" href="/reports/reorder.xlsx">Reorder list (Excel)</a></p></section>
+<section><h2>Cheaper elsewhere</h2><p class="note">Items last bought from a supplier who is not the cheapest one you have used this year.</p>{{ table(P.savings, [('name','Item',''),('bought_from','Last bought from',''),('paid','Paid','money'),('cheapest','Cheapest supplier',''),('cheapest_cost','Their price','money'),('saving_per_unit','Saving per unit','money')], 'You are already buying from the cheapest supplier.') }}
+<p><a class="btn light" href="/reports/supplier_prices.xlsx">Full supplier price comparison (Excel)</a></p></section>
 <section><h2>Stock adjustments waiting</h2>{{ table(P.requests, [('requested_at','Asked',''),('name_en','Item',''),('qty_change','Change','num'),('value','Value','money'),('reason','Reason',''),('requested_by_name','By','')], 'Nothing waiting.') }}
 <p class="note">Approve or reject on the till: Inventory → Adjustment Requests.</p></section>
 {% endblock %}
