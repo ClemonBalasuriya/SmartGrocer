@@ -151,7 +151,8 @@ def receive_against_po(conn, po_id: int, lines: list[dict], *, staff_id: int, pa
         grn_lines.append({"product_id": it["product_id"], "qty": q,
                           "cost_price": ln.get("cost_price", it["unit_cost"]),
                           "expiry_date": ln.get("expiry_date"), "mfg_date": ln.get("mfg_date"),
-                          "expiry_period_days": ln.get("expiry_period_days"), "lot_no": ln.get("lot_no")})
+                          "expiry_period_days": ln.get("expiry_period_days"), "lot_no": ln.get("lot_no"),
+                          "marked_price": ln.get("marked_price")})
     if not grn_lines:
         raise ValueError("Enter the quantities that arrived.")
     try:

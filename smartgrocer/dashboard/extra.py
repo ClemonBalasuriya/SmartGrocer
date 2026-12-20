@@ -25,6 +25,10 @@ def alerts(conn) -> list[dict]:
         if gone["count"]:
             add("bad", f"{gone['count']} expired batch(es) still in stock (LKR {gone['value']:,.0f}) - remove from shelf",
                 "/stock")
+        from .. import shelf   # 3.3
+        sh = shelf.summary(conn)
+        if sh["count"]:
+            add("warn", f"{sh['count']} item(s) need a shelf check (older packs / two prices)", "/stock")
         exp = kpis.expiring(conn, 7)
         if exp:
             add("bad", f"{len(exp)} batch(es) expire within 7 days", "/stock")

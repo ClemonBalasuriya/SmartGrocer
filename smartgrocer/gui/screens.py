@@ -19,6 +19,7 @@ from .. import cash_drawer as cash_drawer_module
 from .. import catalog_ext, customers_ext, purchase_orders, settings_store
 from .. import expiry as expiry_module
 from .. import waste as waste_module
+from .. import shelf as shelf_module
 from .. import customers as customers_module
 from .. import receipts as receipts_module
 from .. import suppliers as suppliers_module
@@ -1258,6 +1259,16 @@ class DashboardScreen(BaseScreen):
                     f"{gone['count']} expired batch(es) are still in stock (LKR {gone['value']:,.0f} at cost). "
                     "Take them off the shelf today: Inventory > Expired Stock.")}] + list(cards)
         except Exception:  # noqa: BLE001 - an alert must never break the dashboard
+            pass
+        try:   # 3.3: shelf checks (older packs behind newer, two prices, till signals)
+            sh = shelf_module.summary(self.conn)
+            if sh["count"]:
+                cards = list(cards)
+                cards.insert(1 if cards and cards[0].get("kind") == "expiry" else 0, {"kind": "stock", "text": (
+                    f"{sh['count']} item(s) to check on the shelf (older packs behind newer ones, or two printed "
+                    f"prices{', ' + str(sh['till_signals']) + ' flagged by the till' if sh['till_signals'] else ''}). "
+                    "Inventory > Shelf Check.")})
+        except Exception:  # noqa: BLE001
             pass
 
         # Kind → action hint mapping for actionable insight types
@@ -2631,7 +2642,7 @@ class POSScreen(BaseScreen):
                 self.cart_add_barcode_var.set("")
                 return
         self.cart_add_status_label.configure(text="")
-        self._add_product_to_cart(product["id"], qty)
+        self._add_product_to_cart(product["id"], qty, gs1=gs1)
         self.cart_add_barcode_var.set("")
         self.cart_add_qty_var.set("1")
         self.cart_add_barcode_entry.focus_set()
@@ -2699,7 +2710,30 @@ class POSScreen(BaseScreen):
             entry.focus_set()
         return _select
 
-    def _add_product_to_cart(self, product_id: int, qty: float | None = None):
+    def _ask_pack_price(self, product, choices) -> float | None:
+        """3.3: packs of this item are on the shelf at more than one printed
+        price (old and new stock). Ask which price is on the pack in the
+        customer's hand - one tap. None = cancelled."""
+        win = ctk.CTkToplevel(self)
+        win.title("Which price is on the pack?")
+        win.configure(fg_color=theme.BG_LIGHT)
+        win.grab_set()
+        picked = {"price": None}
+        ctk.CTkLabel(win, text=f"{product['name_en']}\nWhich price is printed on the customer's pack?",
+                     font=("Segoe UI", 15, "bold"), justify="left").pack(padx=20, pady=(16, 10), anchor="w")
+
+        def choose(price):
+            picked["price"] = price
+            win.destroy()
+        for c in choices:
+            styled_button(win, c["label"], lambda pr=c["price"]: choose(pr),
+                          kind="primary" if c is choices[-1] else "secondary").pack(fill="x", padx=20, pady=4)
+        styled_button(win, "Cancel", win.destroy, kind="secondary").pack(pady=(10, 16))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        self.wait_window(win)
+        return picked["price"]
+
+    def _add_product_to_cart(self, product_id: int, qty: float | None = None, gs1: dict | None = None):
         """Shared by the manual 'select a result + Add to Cart' flow, an
         exact-barcode scan into the search box, and the code/barcode box
         right above the checkout list - all add the same way. qty defaults
@@ -2718,10 +2752,29 @@ class POSScreen(BaseScreen):
             return
         tier_field = {"cash": "cash_price", "credit": "credit_price", "wholesale": "wholesale_price"}[self.tier_var.get()]
         unit_price = p[tier_field]
+        hints = {}
+        name = p["name_en"]
+        if gs1 and (gs1.get("lot") or gs1.get("expiry")):
+            # the pack's own QR code says which batch it is (3.3)
+            hints = {"expiry_hint": gs1.get("expiry"), "lot_hint": gs1.get("lot")}
+        else:
+            try:
+                choices = pos.price_choices(self.conn, product_id, self.tier_var.get())
+            except Exception:  # noqa: BLE001 - never block a sale over this
+                choices = []
+            if len(choices) > 1:
+                price = self._ask_pack_price(p, choices)
+                if price is None:
+                    return
+                hints = {"pack_price": price}
+                unit_price = min(unit_price, price)
+                name = f"{p['name_en']} (pack LKR {price:,.0f})"
+            elif len(choices) == 1 and choices[0]["price"] < unit_price:
+                unit_price = choices[0]["price"]     # every pack in stock shows a lower printed price
         discount, offer_name = offers_module.line_discount_amount(
             self.conn, product_id, p["category"], qty, unit_price, self._current_is_loyalty())
-        self.cart.append({"product_id": product_id, "name": p["name_en"], "qty": qty, "unit_price": unit_price,
-                           "discount": discount, "offer_name": offer_name})
+        self.cart.append({"product_id": product_id, "name": name, "qty": qty, "unit_price": unit_price,
+                           "discount": discount, "offer_name": offer_name, **hints})
         self.refresh_cart()
 
     def refresh_cart(self):
@@ -2826,7 +2879,7 @@ class POSScreen(BaseScreen):
         cid = row["id"] if row is not None else None
         special = pos._customer_prices(self.conn, cid, [ln["product_id"] for ln in self.cart]) if cid else {}
         for line in self.cart:
-            if line.get("price_override") is not None:
+            if line.get("price_override") is not None or line.get("pack_price") is not None:
                 continue
             if line["product_id"] in special:
                 line.setdefault("tier_price", line["unit_price"])
@@ -2927,7 +2980,9 @@ class POSScreen(BaseScreen):
         staff_id = self.app.current_staff_id
         customer_row = self._selected_customer_row()
         cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0),
-                                   unit_price=c.get("price_override"), override_reason=c.get("override_reason", ""))
+                                   unit_price=c.get("price_override"), override_reason=c.get("override_reason", ""),
+                                   pack_price=c.get("pack_price"), expiry_hint=c.get("expiry_hint"),
+                                   lot_hint=c.get("lot_hint"))
                       for c in self.cart]
         net_total = sum(c["qty"] * c["unit_price"] - c.get("discount", 0.0) for c in self.cart)
         net_total -= self._promotion_preview()
@@ -3155,7 +3210,9 @@ class POSScreen(BaseScreen):
             return
         staff_id = self.app.current_staff_id
         customer_row = self._selected_customer_row()
-        cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0))
+        cart_lines = [pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0),
+                                   pack_price=c.get("pack_price"), expiry_hint=c.get("expiry_hint"),
+                                   lot_hint=c.get("lot_hint"))
                       for c in self.cart]
         try:
             pos.hold_cart(self.conn, staff_id=staff_id, cart=cart_lines, price_tier=self.tier_var.get(),
@@ -3208,10 +3265,16 @@ class POSScreen(BaseScreen):
                 if p is None:
                     continue
                 unit_price = p[tier_field]
+                hints = {k: getattr(line, k) for k in ("pack_price", "expiry_hint", "lot_hint")
+                         if getattr(line, k) is not None}
+                name = p["name_en"]
+                if line.pack_price is not None:
+                    unit_price = min(unit_price, line.pack_price)
+                    name = f"{p['name_en']} (pack LKR {line.pack_price:,.0f})"
                 discount, offer_name = offers_module.line_discount_amount(
                     self.conn, line.product_id, p["category"], line.qty, unit_price, is_loyalty)
-                new_cart.append({"product_id": line.product_id, "name": p["name_en"], "qty": line.qty,
-                                  "unit_price": unit_price, "discount": discount, "offer_name": offer_name})
+                new_cart.append({"product_id": line.product_id, "name": name, "qty": line.qty,
+                                  "unit_price": unit_price, "discount": discount, "offer_name": offer_name, **hints})
             self.cart = new_cart
             pos.delete_held_invoice(self.conn, held_id)
             self.refresh_cart()
@@ -3498,6 +3561,9 @@ class InventoryScreen(BaseScreen):
                       kind="danger").pack(side="left", padx=8)
         styled_button(btn_row2, "Shelf-life Defaults", lambda: open_shelf_life_defaults_dialog(self),
                       kind="secondary").pack(side="left", padx=8)
+        # 3.3: customers pick from the back / old and new prices side by side
+        styled_button(btn_row2, "Shelf Check", lambda: open_shelf_check_dialog(self),
+                      kind="primary").pack(side="left", padx=8)
 
         btn_row3 = ctk.CTkFrame(self, fg_color="transparent")
         btn_row3.pack(fill="x", padx=12, pady=(6, 0))
@@ -3807,6 +3873,23 @@ class InventoryScreen(BaseScreen):
             except ValueError as e:
                 messagebox.showerror("Cannot save", str(e))
                 return
+            # 3.3: a price rise while old packs (with the old printed price) are still in the shop
+            try:
+                old_price = float(product["cash_price"])
+                new_price = float(self.conn.execute("SELECT cash_price FROM products WHERE id=?",
+                                                    (product_id,)).fetchone()[0])
+                unmarked = self.conn.execute(
+                    "SELECT COALESCE(SUM(qty_remaining),0) FROM stock_batches WHERE product_id=? AND qty_remaining>0 "
+                    "AND marked_price IS NULL", (product_id,)).fetchone()[0]
+                if new_price > old_price + 0.005 and unmarked > 0 and messagebox.askyesno(
+                        "Old packs in the shop", (
+                            f"{unmarked:g} unit(s) are already in the shop. Do their packs show the OLD price "
+                            f"LKR {old_price:,.2f} printed on them?\n\nYes = keep selling those at LKR {old_price:,.2f} "
+                            f"until they are sold (the new price applies to new stock).\nNo = LKR {new_price:,.2f} "
+                            "for everything (e.g. loose items with no printed price).")):
+                    pos.keep_old_price_for_stock(self.conn, product_id, old_price)
+            except Exception:  # noqa: BLE001 - the product itself is already saved
+                pass
             audit.record(
                 self.conn, actor_staff_id=self.app.current_staff_id, action="product.edit",
                 details=f"{product['code']} - {name_var.get().strip()}",
@@ -4087,6 +4170,12 @@ class InventoryScreen(BaseScreen):
         ctk.CTkOptionMenu(ctx.existing_frame, values=["(no period)", *expiry_module.PERIODS],
                           variable=ctx.existing_period_var).pack(fill="x", padx=16)
         ctx.existing_lot_var = tk.StringVar()
+        # 3.3: the price printed on these packs (MRP) - the till never charges more
+        ctx.existing_marked_var, _ = field(ctx.existing_frame, "Price printed on the packs (MRP, optional):")
+        ctx.raise_price_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(ctx.existing_frame, variable=ctx.raise_price_var,
+                        text="If this printed price is HIGHER than the shelf price, make it the new shelf price\n"
+                             "(packs already in the shop keep selling at their old price)").pack(anchor="w", padx=16, pady=(6, 0))
 
         # --- New-product path: the full catalog-entry form. ---
         ctx.new_frame = ctk.CTkFrame(ctx.body, fg_color="transparent")
@@ -4109,6 +4198,7 @@ class InventoryScreen(BaseScreen):
         ctk.CTkOptionMenu(ctx.new_frame, values=["(no period)", *expiry_module.PERIODS],
                           variable=ctx.period_var).pack(fill="x", padx=16)
         ctx.lot_var = tk.StringVar()
+        ctx.marked_var, _ = field(ctx.new_frame, "Price printed on the packs (MRP, optional):")
         flags_row = ctk.CTkFrame(ctx.new_frame, fg_color="transparent")
         flags_row.pack(fill="x", padx=16, pady=(14, 0))
         ctx.perishable_var = tk.BooleanVar(value=False)
@@ -4355,6 +4445,8 @@ class InventoryScreen(BaseScreen):
         ctx.existing_mfg_var.set("")
         ctx.existing_period_var.set("(no period)")
         ctx.existing_lot_var.set("")
+        ctx.existing_marked_var.set("")
+        ctx.marked_var.set("")
         ctx.mfg_var.set("")
         ctx.shelf_life_var.set("")
         ctx.period_var.set("(no period)")
@@ -4400,7 +4492,8 @@ class InventoryScreen(BaseScreen):
             )
             return
         try:
-            pos.receive_stock(
+            marked = float(ctx.existing_marked_var.get()) if ctx.existing_marked_var.get().strip() else None
+            new_batch = pos.receive_stock(
                 self.conn, product_id=product["id"],
                 qty=float(ctx.qty_received_var.get() or 0),
                 cost_price=float(ctx.existing_cost_var.get()) if ctx.existing_cost_var.get().strip() else None,
@@ -4411,7 +4504,14 @@ class InventoryScreen(BaseScreen):
                 expiry_period_days=expiry_module.PERIODS.get(ctx.existing_period_var.get()),
                 lot_no=ctx.existing_lot_var.get().strip() or None,
                 expiry_source=self._addproduct_expiry_source(ctx, ctx.existing_expiry_var.get()),
+                marked_price=marked,
             )
+            price_note = ""
+            if marked is not None and marked > float(product["cash_price"]) + 0.005 and ctx.raise_price_var.get():
+                kept = pos.raise_price_with_new_stock(self.conn, product["id"], marked, new_batch)
+                price_note = (f" Shelf price is now LKR {marked:,.2f}"
+                              + (f"; the {kept:g} older pack(s) keep LKR {float(product['cash_price']):,.2f}." if kept else "."))
+            rotation = shelf_module.rotation_note(self.conn, product["id"], new_batch) or ""
         except ValueError as e:
             # A plain in-dialog message rather than messagebox.showerror
             # here - on this specific dialog, a popped-up messagebox was
@@ -4435,9 +4535,10 @@ class InventoryScreen(BaseScreen):
         ctx.session_count["n"] += 1
         self._addproduct_update_session_label(ctx)
         ctx.status_label.configure(
-            text=f"Added {ctx.qty_received_var.get()} {product['unit']} to '{product['name_en']}'. "
-                 f"Ready for the next item - scan/type its code, or click Done to finish.",
-            text_color=theme.SUCCESS_GREEN,
+            text=f"Added {ctx.qty_received_var.get()} {product['unit']} to '{product['name_en']}'.{price_note} "
+                 + (f"\n{rotation}\n" if rotation else "")
+                 + "Ready for the next item - scan/type its code, or click Done to finish.",
+            text_color=theme.ACCENT_AMBER_HOVER if rotation else theme.SUCCESS_GREEN,
         )
         self._addproduct_reset_form(ctx)
 
@@ -4479,6 +4580,7 @@ class InventoryScreen(BaseScreen):
                 expiry_period_days=expiry_module.PERIODS.get(ctx.period_var.get()),
                 lot_no=ctx.lot_var.get().strip() or None,
                 expiry_source=self._addproduct_expiry_source(ctx, ctx.expiry_var.get()),
+                marked_price=float(ctx.marked_var.get()) if ctx.marked_var.get().strip() else None,
             )
         except ValueError as e:
             # See the matching comment in _addproduct_save_existing() above -
@@ -7561,6 +7663,131 @@ def open_forecast_masking_setting(screen) -> None:
         settings_store.set(screen.conn, "forecast_mask_unavailable", "0")
 
 
+def open_shelf_check_dialog(screen) -> None:
+    """3.3: products whose shelf may not match the records - customers took
+    newer packs from the back, or old and new printed prices are mixed.
+    Staff look at the shelf, then count by date / price or confirm it matches."""
+    conn = screen.conn
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Shelf Check")
+    fit_dialog(dialog, 860, 560)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    ctk.CTkLabel(dialog, wraplength=820, justify="left", text=(
+        "Customers often take packs from the back of the shelf, so older packs can stay behind while the records "
+        "say they were sold. Check these items: bring older packs to the front, keep packs with different printed "
+        "prices apart, then 'Count by date / price' (or 'Shelf matches' if all is right). Items flagged 'Till' "
+        "had a pack sold that the records didn't expect.")).pack(anchor="w", padx=16, pady=(12, 4))
+    tree = make_treeview(dialog, ["Item", "Code", "In stock", "Oldest expiry", "Why"],
+                         {"Item": 200, "Code": 110, "In stock": 70, "Oldest expiry": 100, "Why": 330}, rows=12)
+    tree.master_frame.pack(fill="both", expand=True, padx=16, pady=6)
+
+    def load():
+        tree_clear(tree)
+        for it in shelf_module.check_list(conn):
+            tag = "overdue" if "till" in it["reasons"] else ("critical_3day" if "rotation" in it["reasons"] else None)
+            tree_insert(tree, (it["name"], it["code"], f"{it['qty']:g}", it["oldest_expiry"] or "-", it["why"]),
+                        tag=tag, iid=str(it["product_id"]))
+
+    def selected():
+        sel = tree.selection()
+        if not sel:
+            messagebox.showinfo("Select", "Select an item first.", parent=dialog)
+            return None
+        return int(sel[0])
+
+    def count():
+        pid = selected()
+        if pid is not None:
+            open_shelf_count_dialog(screen, pid, on_done=load, parent=dialog)
+
+    def matches():
+        pid = selected()
+        if pid is not None:
+            shelf_module.dismiss(conn, pid, staff_id=screen.app.current_staff_id)
+            load()
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Count by date / price", count, kind="primary").pack(side="left", padx=6)
+    styled_button(row, "Shelf matches", matches, kind="secondary").pack(side="left", padx=6)
+    styled_button(row, "Close", dialog.destroy, kind="secondary").pack(side="left", padx=6)
+    load()
+
+
+def open_shelf_count_dialog(screen, product_id: int, on_done=None, parent=None) -> None:
+    """Count packs on the shelf for each expiry date / printed price; the
+    system moves quantities between batches to match (shelf.recount)."""
+    conn = screen.conn
+    if not permissions_module.can(conn, screen.app.current_staff_id, "stock.adjust"):
+        messagebox.showwarning("Not allowed", "Ask a manager or the Owner to save shelf counts.", parent=parent)
+        return
+    p = conn.execute("SELECT name_en, cash_price FROM products WHERE id=?", (product_id,)).fetchone()
+    cands = shelf_module.recount_candidates(conn, product_id)
+    if not cands:
+        messagebox.showinfo("Shelf count", "No recent batches to count for this item.", parent=parent)
+        return
+    win = ctk.CTkToplevel(parent or screen)
+    win.title(f"Count on the shelf - {p['name_en']}")
+    fit_dialog(win, 640, 520)
+    win.configure(fg_color=theme.BG_LIGHT)
+    win.grab_set()
+    ctk.CTkLabel(win, wraplength=600, justify="left", text=(
+        "Count the packs on the shelf (and in the store room) for each expiry date / printed price. Leave a box as it "
+        "is if you didn't check that batch. Packs you can't match to any line: add them to the closest date.")
+                 ).pack(anchor="w", padx=16, pady=(12, 6))
+    body = ctk.CTkScrollableFrame(win, fg_color="transparent")
+    body.pack(fill="both", expand=True, padx=16)
+    entries = {}
+    for c in cands:
+        r = ctk.CTkFrame(body, fg_color="transparent")
+        r.pack(fill="x", pady=3)
+        price = c["marked_price"] if c["marked_price"] is not None else p["cash_price"]
+        src = expiry_module.SOURCE_LABELS.get(c["expiry_source"], c["expiry_source"])
+        ctk.CTkLabel(r, width=430, anchor="w", text=(
+            f"Expiry {c['expiry_date'] or 'none'} ({src}) - LKR {price:,.2f}"
+            f"{' printed' if c['marked_price'] is not None else ''} - received {c['received_date']} - "
+            f"records: {c['qty_remaining']:g}")).pack(side="left")
+        v = tk.StringVar(value=f"{c['qty_remaining']:g}")
+        ctk.CTkEntry(r, textvariable=v, width=80).pack(side="left", padx=8)
+        entries[c["id"]] = (v, c["qty_remaining"])
+
+    def save():
+        counts = {}
+        try:
+            for bid, (v, old) in entries.items():
+                txt = v.get().strip()
+                if txt == "":
+                    continue
+                q = float(txt)
+                if abs(q - float(old)) > 1e-9:
+                    counts[bid] = q
+        except ValueError:
+            messagebox.showerror("Count", "Counts must be numbers.", parent=win)
+            return
+        if not counts:
+            shelf_module.dismiss(conn, product_id, staff_id=screen.app.current_staff_id)
+            win.destroy()
+            if on_done:
+                on_done()
+            return
+        try:
+            res = shelf_module.recount(conn, product_id, counts, staff_id=screen.app.current_staff_id)
+        except ValueError as e:
+            messagebox.showerror("Count", str(e), parent=win)
+            return
+        msg = f"Saved. {res['moved']:g} unit(s) moved between dates/prices."
+        if abs(res["difference"]) > 1e-9:
+            msg += f"\nTotal stock changed by {res['difference']:+g} (recorded as a stock count)."
+        messagebox.showinfo("Shelf count", msg, parent=win)
+        win.destroy()
+        screen.refresh()
+        if on_done:
+            on_done()
+
+    styled_button(win, "Save count", save, kind="success").pack(pady=12)
+
+
 def open_expired_stock_dialog(screen) -> None:
     """3.2: batches past their expiry that still have stock. Staff take them
     off the shelf and confirm (written off as 'expired', found by the expiry
@@ -7705,8 +7932,9 @@ def open_delivery_dialog(screen) -> None:
     add_row = ctk.CTkFrame(dialog, fg_color="transparent")
     add_row.pack(fill="x", padx=16, pady=(8, 0))
     code_var, qty_var, cost_var, exp_var = tk.StringVar(), tk.StringVar(), tk.StringVar(), tk.StringVar()
-    for label, var, width in (("Barcode", code_var, 140), ("Qty", qty_var, 60), ("Cost each", cost_var, 80),
-                              ("Expiry YYYY-MM-DD", exp_var, 120)):
+    mrp_var = tk.StringVar()   # 3.3: price printed on the packs
+    for label, var, width in (("Barcode", code_var, 130), ("Qty", qty_var, 55), ("Cost each", cost_var, 75),
+                              ("Expiry YYYY-MM-DD", exp_var, 115), ("Pack price (MRP)", mrp_var, 110)):
         ctk.CTkEntry(add_row, textvariable=var, width=width, placeholder_text=label).pack(side="left", padx=(0, 6))
     # 3.2: no date on the pack -> pick how long it keeps; QR codes fill the date
     period_var = tk.StringVar(value="(no period)")
@@ -7748,12 +7976,18 @@ def open_delivery_dialog(screen) -> None:
             messagebox.showerror("Check the numbers", "Quantity and cost must be numbers.", parent=dialog)
             return
         exp = exp_var.get().strip() or None
+        try:
+            mrp = float(mrp_var.get()) if mrp_var.get().strip() else None
+        except ValueError:
+            messagebox.showerror("Pack price", "The printed price must be a number.", parent=dialog)
+            return
         lines.append({"product_id": product["id"], "name": product["name_en"], "qty": qty, "cost_price": cost,
+                      "marked_price": mrp,
                       "expiry_date": exp, "mfg_date": (gs1 or {}).get("production"),
                       "lot_no": (gs1 or {}).get("lot"), "expiry_period_days": period,
                       "period_label": period_var.get() if period else None,
                       "expiry_source": "qr" if gs1 and gs1.get("expiry") and gs1["expiry"] == exp else None})
-        for v in (code_var, qty_var, cost_var, exp_var):
+        for v in (code_var, qty_var, cost_var, exp_var, mrp_var):
             v.set("")
         period_var.set("(no period)")
         redraw()
@@ -7783,7 +8017,25 @@ def open_delivery_dialog(screen) -> None:
             messagebox.showerror("Can't save delivery", str(e), parent=dialog)
             return
         grn = conn.execute("SELECT grn_no, total FROM purchases WHERE id=?", (purchase_id,)).fetchone()
-        messagebox.showinfo("Delivery saved", f"{grn['grn_no']} saved - LKR {grn['total']:,.2f}.", parent=dialog)
+        # 3.3: older stock to bring to the front, and higher printed prices
+        notes, raises = [], []
+        for r in conn.execute("SELECT pi.product_id, pi.batch_id, b.marked_price, p.cash_price, p.name_en "
+                              "FROM purchase_items pi JOIN stock_batches b ON b.id=pi.batch_id "
+                              "JOIN products p ON p.id=pi.product_id WHERE pi.purchase_id=?", (purchase_id,)).fetchall():
+            n = shelf_module.rotation_note(conn, r["product_id"], r["batch_id"])
+            if n:
+                notes.append(n)
+            if r["marked_price"] is not None and r["marked_price"] > r["cash_price"] + 0.005:
+                raises.append(r)
+        for r in raises:
+            if messagebox.askyesno("New printed price", (
+                    f"{r['name_en']}: the new packs show LKR {r['marked_price']:,.2f}, the shelf price is "
+                    f"LKR {r['cash_price']:,.2f}.\n\nMake LKR {r['marked_price']:,.2f} the shelf price? Packs "
+                    "already in the shop keep selling at their old price."), parent=dialog):
+                pos.raise_price_with_new_stock(conn, r["product_id"], r["marked_price"], r["batch_id"])
+        messagebox.showinfo("Delivery saved", f"{grn['grn_no']} saved - LKR {grn['total']:,.2f}."
+                            + ("\n\nPut older stock in front:\n- " + "\n- ".join(notes) if notes else ""),
+                            parent=dialog)
         dialog.destroy()
         screen.refresh()
 

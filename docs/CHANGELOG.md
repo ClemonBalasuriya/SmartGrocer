@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.3.0 (20 December 2026) - the shelf in real life
+
+- **Customers picking from the back of the shelf**: sales are still booked first-expiring-first, but the
+  shop is now kept in line with the real shelf (`shelf.py`):
+  - rotation reminder when receiving - "N older packs are still in the shop, put them in front";
+  - the till notices a mismatch - when the pack's QR code (lot / expiry) or the price printed on the
+    pack points to a batch the records show as sold out, the sale goes through and the item is flagged;
+    a QR code with a lot in stock books that exact batch;
+  - Inventory -> Shelf Check lists items to look at (till flags, oldest batch expiring within 14 days while
+    newer stock exists, packs at two prices) and "Count by date / price" moves quantities between batches
+    to match the shelf (ledger reason `count`, ref `shelf check`; a different total is a stock count).
+    Shown on the till dashboard and the owner dashboard's alerts, with a report.
+- **Old and new prices on the shelf**: each batch can record the price printed on its packs
+  (`stock_batches.marked_price`, entered at receiving or deliveries). The till never charges more than
+  the printed price: with packs at two prices in stock it asks "Which price is on the pack?" (one tap)
+  and books that batch; without a choice, older packs are charged their own printed price. A delivery
+  with a higher printed price can raise the shelf price while older packs keep theirs; editing a price
+  upwards asks whether the packs in the shop show the old price. Printed-price lines are marked
+  "price printed on the pack" and don't need minimum-price approval.
+- Cart lines carry `pack_price`, `expiry_hint`, `lot_hint` through checkout, held bills and the offline
+  queue. Schema version 5 (additions only).
+
 ## 3.2.0 (20 December 2026) - data for future research
 
 - **Expiry dates for every batch** (`expiry.py`): each batch now records where its expiry came from

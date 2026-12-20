@@ -260,6 +260,15 @@ def promotion_uplift_report(conn, start, end) -> Report:
         experiments.promotion_uplift_table(conn)
 
 
+def shelf_check_report(conn, start, end) -> Report:
+    from . import shelf
+    rows = shelf.check_list(conn)
+    for r in rows:
+        r["reasons"] = ", ".join(r["reasons"])
+    return "Shelf check", [("name", "Item", ""), ("code", "Code", ""), ("qty", "In stock", "num"),
+                           ("oldest_expiry", "Oldest expiry", ""), ("why", "Why", "")], rows
+
+
 def shift_report(conn, start, end) -> Report:
     rows = [dict(r) for r in conn.execute(
         """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
@@ -370,6 +379,7 @@ CATALOG = {
     "unusual_sales": ("Unusual sales today", unusual_sales_report, "reports.view"),
     "forecast": ("Demand forecast", forecast_report, "reports.view"),
     "expired_stock": ("Expired stock - remove from shelf", expired_stock_report, "reports.view"),
+    "shelf_check": ("Shelf check (older packs, two prices)", shelf_check_report, "reports.view"),
     "waste": ("Waste and write-offs", waste_report, "reports.view"),
     "batch_outcomes": ("Batch outcomes (research)", batch_outcomes_report, "reports.view"),
     "stockouts": ("Out-of-stock days and lost sales", stockout_report, "reports.view"),

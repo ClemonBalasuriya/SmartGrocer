@@ -217,6 +217,20 @@ CREATE TABLE IF NOT EXISTS customer_erasures (
     reason       TEXT
 );
 
+-- 3.3: the till sold a pack the records didn't expect (customer picked an
+-- older pack from the back, or an old printed price) -> shelf check (shelf.py)
+CREATE TABLE IF NOT EXISTS shelf_signals (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id   INTEGER NOT NULL REFERENCES products(id),
+    at           TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    detail       TEXT,
+    invoice_id   INTEGER REFERENCES invoices(id),
+    resolved_at  TEXT,
+    resolved_by  INTEGER REFERENCES staff(id)
+);
+CREATE INDEX IF NOT EXISTS idx_shelf_signals_open ON shelf_signals(product_id, resolved_at);
+
 -- Phase 9: hardware / deployment settings, one row per key
 CREATE TABLE IF NOT EXISTS app_settings (
     key    TEXT PRIMARY KEY,
@@ -256,7 +270,9 @@ COLUMNS = [
     ("products", "shelf_life_days", "INTEGER"),
     ("stock_batches", "expiry_source", "TEXT"),
     ("stock_batches", "lot_no", "TEXT"),
-    ("waste_events", "found_by", "TEXT"),       # 'staff' (write-off) or 'expiry_check' (3.2)
+    ("waste_events", "found_by", "TEXT"),
+    # 3.3: price printed on the packs of a batch (MRP) - the till never charges more
+    ("stock_batches", "marked_price", "REAL"),       # 'staff' (write-off) or 'expiry_check' (3.2)
     # Phase 6
     ("customers", "category", "TEXT"),
     ("customers", "member_code", "TEXT"),

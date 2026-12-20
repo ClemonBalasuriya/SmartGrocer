@@ -20,6 +20,15 @@ typed by staff and also count as real). `period`, `product_shelf_life`, `default
 real dates only for Objective 2, or report the two groups separately. Default guesses are never used
 for discounts.
 
+## Batch-level numbers and real shelves (3.3)
+
+Sales are booked against the first-expiring batch, but customers often take newer packs from the back.
+Until a shelf check corrects it, per-batch quantities (and so batch outcomes and waste labels) are
+approximate; product totals are exact. Shelf counts are in the ledger (reason `count`, ref starting
+`shelf check`) and till mismatches in `shelf_signals`, so analysis can measure how often it happens.
+Sales scanned from a pack's QR code with a lot number are booked to the exact batch. For Objective 2,
+prefer products with regular shelf checks or QR codes, and report this limit.
+
 ## How to get the data
 
 Network → Research → **Research Export (anonymised)** writes a copy with names, phone numbers,

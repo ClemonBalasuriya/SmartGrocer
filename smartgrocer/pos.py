@@ -55,6 +55,23 @@ class CartLine:
     discount: float = 0.0  # flat currency amount off this line
     unit_price: float | None = None   # manual price override (3.0); None = the tier price
     override_reason: str = ""
+    # 3.3 - which pack the customer actually brought (they may pick from the
+    # back of the shelf, or a pack with an old printed price):
+    pack_price: float | None = None   # price printed on the pack, chosen at the till
+    expiry_hint: str | None = None    # from the pack's QR code
+    lot_hint: str | None = None       # from the pack's QR code
+
+
+def _cart_dict(c: "CartLine") -> dict:
+    return {"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0),
+            "unit_price": c.unit_price, "override_reason": c.override_reason, "pack_price": c.pack_price,
+            "expiry_hint": c.expiry_hint, "lot_hint": c.lot_hint}
+
+
+def cart_line_from_dict(d: dict) -> "CartLine":
+    return CartLine(product_id=d["product_id"], qty=d["qty"], discount=d.get("discount", 0.0) or 0.0,
+                    unit_price=d.get("unit_price"), override_reason=d.get("override_reason") or "",
+                    pack_price=d.get("pack_price"), expiry_hint=d.get("expiry_hint"), lot_hint=d.get("lot_hint"))
 
 
 PAYMENT_METHODS = ("cash", "card", "cheque", "credit", "bank", "qr", "points", "voucher")
@@ -260,6 +277,7 @@ def add_product(
     expiry_period_days: int | None = None,
     lot_no: str | None = None,
     expiry_source: str | None = None,
+    marked_price: float | None = None,
 ) -> int:
     """Register a brand-new product in the catalog.
 
@@ -343,11 +361,12 @@ def add_product(
         payment_status = "credit" if payment_method == "credit" else "paid"
         batch_cur = conn.execute(
             """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
-               received_date,expiry_date,cost_price,supplier_id,payment_status,expiry_source,mfg_date,lot_no)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+               received_date,expiry_date,cost_price,supplier_id,payment_status,expiry_source,mfg_date,lot_no,
+               marked_price)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (product_id, f"OPENING-{datetime.now().date().isoformat()}", initial_qty, initial_qty,
              datetime.now().date().isoformat(), expiry_date, cost_price, supplier_id, payment_status,
-             exp_source, mfg_date or None, lot_no or None),
+             exp_source, mfg_date or None, lot_no or None, _clean_marked(marked_price)),
         )
         if supplier_id is not None and payment_method != "cash":
             suppliers_module.record_purchase_payment(
@@ -472,6 +491,7 @@ def receive_stock(
     expiry_period_days: int | None = None,
     lot_no: str | None = None,
     expiry_source: str | None = None,
+    marked_price: float | None = None,
 ) -> int:
     """Add stock for a product that ALREADY exists in the catalog (a
     restock / GRN) - as opposed to add_product, which creates the catalog
@@ -514,10 +534,11 @@ def receive_stock(
     cur = conn.execute(
         """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
            received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref,
-           expiry_source,mfg_date,lot_no)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           expiry_source,mfg_date,lot_no,marked_price)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (product_id, batch_no, qty, qty, datetime.now().date().isoformat(), expiry_date, cost_price,
-         supplier_id, payment_status, reason, batch_no, expiry_source, mfg_date or None, lot_no or None),
+         supplier_id, payment_status, reason, batch_no, expiry_source, mfg_date or None, lot_no or None,
+         _clean_marked(marked_price)),
     )
     batch_id = cur.lastrowid
     if supplier_id is not None and payment_method != "cash":
@@ -546,6 +567,118 @@ def _next_invoice_no(conn: sqlite3.Connection) -> str:
         return "INV0000001"
     last_n = int(row["invoice_no"].replace("INV", ""))
     return f"INV{last_n + 1:07d}"
+
+
+def _clean_marked(price) -> float | None:
+    """Price printed on the pack (MRP) for a batch; None when not given."""
+    if price in (None, ""):
+        return None
+    price = m.money(price)
+    if price <= 0:
+        raise ValueError("The price printed on the pack must be more than zero.")
+    return price
+
+
+def _pack_cap(batch) -> float | None:
+    try:
+        v = batch["marked_price"]
+    except (IndexError, KeyError):
+        return None
+    return float(v) if v is not None else None
+
+
+def _batches_for_line(conn, line: "CartLine", list_price: float | None = None) -> tuple[list, bool]:
+    """Batches to take this line from, and whether the pack the customer
+    brought matched a batch the system has in stock.
+
+    Normal order is first-expiring first (expired last). When the till knows
+    which pack it is - a lot or expiry date from the pack's QR code, or the
+    price printed on the pack chosen by the cashier - matching batches go
+    first. No match means the shelf and the records differ (for example the
+    customer took an older pack the system thought was already sold): the
+    sale still goes through and the product is flagged for a shelf check."""
+    batches = _fifo_batches(conn, line.product_id)
+    if not (line.lot_hint or line.expiry_hint or line.pack_price is not None):
+        return batches, True
+
+    def matches(b) -> bool:
+        if line.lot_hint and (b["lot_no"] or "") == line.lot_hint:
+            return True
+        if line.expiry_hint and b["expiry_date"] == line.expiry_hint:
+            return True
+        if line.pack_price is not None and list_price is not None:
+            cap = _pack_cap(b)
+            batch_price = min(cap, list_price) if cap is not None else list_price
+            return abs(batch_price - min(m.money(line.pack_price), list_price)) < 0.005
+        return False
+
+    first = [b for b in batches if matches(b)]
+    rest = [b for b in batches if not matches(b)]
+    enough = m.total(b["qty_remaining"] for b in first) + m.QTY_EPSILON >= m.qty(line.qty)
+    return first + rest, bool(first) and enough
+
+
+def price_choices(conn, product_id: int, price_tier: str = "cash", customer_id: int | None = None) -> list[dict]:
+    """The different prices packs of this product can have on the shelf
+    right now (3.3): the shelf price, or a lower price printed on an older
+    batch. Never above the printed price. One entry per price, cheapest
+    first: {price, qty, expiry, label}. More than one entry -> the till asks
+    the cashier which price is on the pack."""
+    p = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+    if p is None:
+        return []
+    special = _customer_prices(conn, customer_id, [product_id])
+    list_price = m.money(special.get(product_id, p[PRICE_FIELD[price_tier]]))
+    out: dict[float, dict] = {}
+    for b in conn.execute("SELECT * FROM stock_batches WHERE product_id=? AND qty_remaining > 0", (product_id,)):
+        cap = _pack_cap(b)
+        price = m.money(min(cap, list_price)) if cap is not None else list_price
+        e = out.setdefault(price, {"price": price, "qty": 0.0, "expiry": None, "printed": cap is not None})
+        e["qty"] = m.qty(e["qty"] + b["qty_remaining"])
+        if b["expiry_date"] and (e["expiry"] is None or b["expiry_date"] < e["expiry"]):
+            e["expiry"] = b["expiry_date"]
+    rows = sorted(out.values(), key=lambda e: e["price"])
+    for e in rows:
+        e["label"] = (f"LKR {e['price']:,.2f}" + (" (shelf price)" if e["price"] == list_price else " (older packs)")
+                      + f" - {e['qty']:g} in stock")
+    return rows
+
+
+def keep_old_price_for_stock(conn, product_id: int, old_price: float, *, exclude_batch: int | None = None,
+                             commit: bool = True) -> float:
+    """After a price rise, the packs already in the shop still show the old
+    printed price: record it on those batches (where no printed price was
+    entered) so the till charges it until they are sold. Returns the units
+    kept at the old price."""
+    rows = conn.execute(
+        "SELECT id, qty_remaining FROM stock_batches WHERE product_id=? AND qty_remaining > 0 AND marked_price IS NULL"
+        + (" AND id <> ?" if exclude_batch else ""),
+        (product_id, exclude_batch) if exclude_batch else (product_id,)).fetchall()
+    for r in rows:
+        conn.execute("UPDATE stock_batches SET marked_price=? WHERE id=?", (m.money(old_price), r["id"]))
+    if commit:
+        conn.commit()
+    return m.total(r["qty_remaining"] for r in rows)
+
+
+def raise_price_with_new_stock(conn, product_id: int, new_price: float, new_batch_id: int | None = None) -> float:
+    """A delivery arrives with a higher printed price: make it the shelf
+    (cash) price, and keep the packs already in the shop at the old price
+    until they are sold. The credit price moves too when it was the same as
+    the cash price. Returns the units kept at the old price."""
+    p = conn.execute("SELECT cash_price, credit_price FROM products WHERE id=?", (product_id,)).fetchone()
+    if p is None:
+        raise ValueError("Product not found")
+    new_price = m.money(new_price)
+    old = m.money(p["cash_price"])
+    if new_price <= old:
+        return 0.0
+    kept = keep_old_price_for_stock(conn, product_id, old, exclude_batch=new_batch_id, commit=False)
+    same_credit = p["credit_price"] is not None and abs(float(p["credit_price"]) - old) < 0.005
+    conn.execute("UPDATE products SET cash_price=?" + (", credit_price=?" if same_credit else "") + " WHERE id=?",
+                 (new_price, new_price, product_id) if same_credit else (new_price, product_id))
+    conn.commit()
+    return kept
 
 
 def _fifo_batches(conn: sqlite3.Connection, product_id: int) -> list[sqlite3.Row]:
@@ -700,6 +833,11 @@ def quote_redemptions(conn, customer_id, points: int, voucher_code: str | None, 
     return points_value, voucher_value
 
 
+def _avg_price(parts, prices) -> float:
+    q = m.total(t for _, t in parts)
+    return m.money(m.total(m.mul(pr, t) for (_, t), pr in zip(parts, prices)) / q) if q else (prices[0] if prices else 0.0)
+
+
 def get_invoice_by_uuid(conn, txn_uuid: str):
     return conn.execute("SELECT * FROM invoices WHERE uuid=?", (txn_uuid,)).fetchone()
 
@@ -770,6 +908,8 @@ def create_invoice(
         return _invoice_result_from_row(conn, existing)
 
     # ---- 1. Read and plan. Nothing is written in this step. ----
+    mismatches = []  # (product_id, kind, detail) - pack on the counter not in the records (3.3)
+    batch_caps = {}  # batch id -> price printed on its packs (3.3)
     plan = []  # (product row, [(batch_id or None, qty)], line discount)
     overrides = []  # per cart line: (override price or None, reason)
     for line in cart:
@@ -784,7 +924,18 @@ def create_invoice(
             raise InsufficientStockError(p["name_en"], line_qty, m.qty(available))
         parts = []
         left = line_qty
-        for b in _fifo_batches(conn, line.product_id):
+        special_lp = _customer_prices(conn, customer_id, [p["id"]]).get(p["id"])
+        lp_for_match = m.money(special_lp if special_lp is not None else p[price_field])
+        ordered, matched = _batches_for_line(conn, line, lp_for_match)
+        if not matched:
+            kind = ("price" if line.pack_price is not None and not (line.lot_hint or line.expiry_hint) else "pack")
+            mismatches.append((p["id"], kind, (
+                f"Pack at LKR {line.pack_price:,.2f} sold, but the records had no stock at that price"
+                if kind == "price" else
+                f"Pack {'lot ' + line.lot_hint if line.lot_hint else 'expiry ' + str(line.expiry_hint)} sold, "
+                "but the records had no stock from that batch")))
+        caps = {b["id"]: _pack_cap(b) for b in ordered}
+        for b in ordered:
             if left <= 0:
                 break
             take = m.qty(min(b["qty_remaining"], left))
@@ -797,8 +948,10 @@ def create_invoice(
                 raise InsufficientStockError(p["name_en"], line_qty, m.qty(line_qty - left))
             parts.append((None, left))  # backorder remainder with no batch reference
         plan.append((p, parts, m.money(line.discount or 0)))
+        batch_caps.update(caps)
         overrides.append((m.money(line.unit_price) if line.unit_price is not None else None,
-                          (line.override_reason or "").strip()))
+                          (line.override_reason or "").strip(),
+                          m.money(line.pack_price) if line.pack_price is not None else None))
 
     # ---- 2. Amounts, in decimal, rounded once per stored line. ----
     item_rows = []  # (product_id, batch_id, qty, unit_price, discount, line_total)
@@ -806,7 +959,7 @@ def create_invoice(
     gross_parts = []
     special = _customer_prices(conn, customer_id, [p["id"] for p, _, _ in plan])
     priced = []  # per cart line: (list price, unit price charged, override reason)
-    for (p, _parts, _d), (override, why) in zip(plan, overrides):
+    for (p, _parts, _d), (override, why, _pack) in zip(plan, overrides):
         list_price = m.money(special.get(p["id"], p[price_field]))
         unit_price = list_price
         if override is not None and abs(override - list_price) > 0.0001:
@@ -817,14 +970,33 @@ def create_invoice(
             unit_price = override
         priced.append((list_price, unit_price, why))
 
+    def part_prices(i: int) -> list[float]:
+        """Price charged for each batch part of cart line i (3.3). Never
+        more than the price printed on the pack: the cashier's choice of
+        pack price, else each batch's own printed price. A manual price
+        change (with its reason) still wins."""
+        p_, parts_, _d = plan[i]
+        list_price_, unit_price_, _w = priced[i]
+        override_, _why, pack_ = overrides[i]
+        if override_ is not None and abs(override_ - list_price_) > 0.0001:
+            return [unit_price_ for _ in parts_]
+        if pack_ is not None:
+            return [m.money(min(unit_price_, pack_)) for _ in parts_]
+        out_ = []
+        for bid, _t in parts_:
+            cap = batch_caps.get(bid)
+            out_.append(m.money(min(unit_price_, cap)) if cap is not None else unit_price_)
+        return out_
+
     # Promotion rules (3.0, promotions_engine.py) on top of the till's own
     # line discounts. The engine only reads; usage is written with the sale.
     promo_applied, promo_line_rule = [], {}
     if apply_promotions:
         from . import promotions_engine
         promo_lines = [promotions_engine.Line(product_id=p["id"], qty=m.total(t for _, t in parts),
-                                              unit_price=unit_price, category=p["category"], discount=d)
-                       for (p, parts, d), (_lp, unit_price, _w) in zip(plan, priced)]
+                                              unit_price=_avg_price(parts, part_prices(i)),
+                                              category=p["category"], discount=d)
+                       for i, (p, parts, d) in enumerate(plan)]
         promo_applied = promotions_engine.evaluate(
             conn, promo_lines, customer_id=customer_id, tier=loyalty_module.customer_tier(conn, customer_id),
             at=datetime.fromisoformat(sold_at) if sold_at else None)
@@ -833,16 +1005,23 @@ def create_invoice(
             promo_line_rule = {i: pl.rule_ids[0] for i, pl in enumerate(promo_lines) if pl.rule_ids}
 
     item_promo = []  # per item row: promotion id or None
+    pack_priced_rows = set()  # item rows charged the price printed on the pack (exempt from minimum price)
     for idx, ((p, parts, line_discount), (list_price, unit_price, why)) in enumerate(zip(plan, priced)):
-        gross = [m.mul(unit_price, take) for _, take in parts]
+        prices = part_prices(idx)
+        gross = [m.mul(pr, take) for (_, take), pr in zip(parts, prices)]
         if line_discount < 0:
             raise ValueError(f"Discount on '{p['name_en']}' can't be negative.")
         if line_discount > m.total(gross) + 0.001:
             raise ValueError(f"Discount on '{p['name_en']}' is more than that line's total.")
         shares = m.split(line_discount, gross)  # spread over every part, backorder included
-        for (batch_id, take), g, share in zip(parts, gross, shares):
-            item_rows.append((p["id"], batch_id, take, unit_price, share, m.money(g - share)))
-            item_extra.append((list_price, why) if unit_price != list_price else (None, None))
+        for (batch_id, take), g, share, pr in zip(parts, gross, shares, prices):
+            if pr != unit_price:
+                pack_priced_rows.add(len(item_rows))
+            item_rows.append((p["id"], batch_id, take, pr, share, m.money(g - share)))
+            if pr != unit_price:
+                item_extra.append((list_price, "price printed on the pack"))
+            else:
+                item_extra.append((list_price, why) if unit_price != list_price else (None, None))
             item_promo.append(promo_line_rule.get(idx))
         gross_parts.extend(gross)
 
@@ -861,7 +1040,8 @@ def create_invoice(
                      for (pid, bid, q, up, d, lt), sh in zip(item_rows, shares)]
 
     if not price_approved:
-        _check_price_rules(conn, item_rows, {p["id"]: p for p, _, _ in plan})
+        _check_price_rules(conn, [r for i, r in enumerate(item_rows) if i not in pack_priced_rows],
+                           {p["id"]: p for p, _, _ in plan})
 
     subtotal = m.total(gross_parts)
     net_total = m.total(r[5] for r in item_rows)  # the invoice IS the sum of its lines
@@ -968,8 +1148,7 @@ def create_invoice(
     # ---- 3. Write everything in one transaction. ----
     command_payload = {
         "staff_id": staff_id,
-        "cart": [{"product_id": c.product_id, "qty": m.qty(c.qty), "discount": m.money(c.discount or 0),
-                  "unit_price": c.unit_price, "override_reason": c.override_reason} for c in cart],
+        "cart": [_cart_dict(c) for c in cart],
         "bill_discount": bill_discount, "discount_reason": discount_reason, "price_approved": True,
         "apply_promotions": apply_promotions,
         "price_tier": price_tier, "payment_type": payment_type, "customer_name": customer_name,
@@ -1009,6 +1188,9 @@ def create_invoice(
             if promo_applied:
                 from . import promotions_engine
                 promotions_engine.record_usage(conn, invoice_id, customer_id, promo_applied)
+            for pid_, kind_, detail_ in mismatches:   # 3.3: the shelf and the records differ
+                conn.execute("INSERT INTO shelf_signals (product_id, at, kind, detail, invoice_id) VALUES (?,?,?,?,?)",
+                             (pid_, sold_at, kind_, detail_, invoice_id))
             conn.executemany(
                 "INSERT INTO invoice_payments (invoice_id, method, amount, reference) VALUES (?,?,?,?)",
                 [(invoice_id, meth, a, references.get(meth)) for meth, a in recorded_payments if a > 0],
@@ -1263,7 +1445,7 @@ def hold_cart(
     customer_id: int | None = None,
     note: str = "",
 ) -> int:
-    cart_json = json.dumps([{"product_id": c.product_id, "qty": c.qty, "discount": c.discount} for c in cart])
+    cart_json = json.dumps([_cart_dict(c) for c in cart])
     cur = conn.execute(
         """INSERT INTO held_invoices (held_at, staff_id, customer_id, price_tier, cart_json, note)
            VALUES (?,?,?,?,?,?)""",
@@ -1289,7 +1471,7 @@ def resume_held_invoice(conn: sqlite3.Connection, held_id: int) -> tuple[list[Ca
     if row is None:
         raise ValueError(f"Unknown held invoice {held_id}")
     raw = json.loads(row["cart_json"])
-    cart = [CartLine(product_id=r["product_id"], qty=r["qty"], discount=r.get("discount", 0.0)) for r in raw]
+    cart = [cart_line_from_dict(r) for r in raw]
     return cart, row["price_tier"], row["customer_id"]
 
 

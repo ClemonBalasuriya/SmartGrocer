@@ -424,9 +424,7 @@ class OfflineConnection:
         result = pos.create_invoice(
             remote,
             staff_id=payload["staff_id"],
-            cart=[pos.CartLine(product_id=c["product_id"], qty=c["qty"], discount=c.get("discount", 0.0),
-                               unit_price=c.get("unit_price"), override_reason=c.get("override_reason") or "")
-                  for c in payload["cart"]],
+            cart=[pos.cart_line_from_dict(c) for c in payload["cart"]],
             bill_discount=payload.get("bill_discount") or 0.0,
             discount_reason=payload.get("discount_reason") or "",
             price_approved=True,           # rules were checked (or approved) at the till

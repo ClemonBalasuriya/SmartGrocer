@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import waste
 
-CSV_TABLES = ("products", "stock_batches", "stock_movements", "invoices", "invoice_items", "waste_events",
+CSV_TABLES = ("products", "stock_batches", "shelf_signals", "stock_movements", "invoices", "invoice_items", "waste_events",
               "returns", "promotion_rules", "promotion_usage", "offer_experiments", "offer_assignments",
               "loyalty_ledger", "purchases", "purchase_items")
 
