@@ -434,6 +434,27 @@ def research_results_report(conn, start, end) -> Report:
         ("needed", "Still needed", "")], rows
 
 
+def research_findings_report(conn, start, end) -> Report:
+    from .intelligence import findings
+    checks = findings.verify()
+    rows = []
+    for f in findings.FINDINGS:
+        mine = [c for c in checks if c["finding"] == f["id"]]
+        rows.append({"id": f["id"], "objective": f["objective"], "finding": f["finding"], "software": f["rule"],
+                     "where": f["where"], "ok": "yes" if mine and all(c["ok"] for c in mine) else "check"})
+    return f"Research findings built into the software ({findings.DATASET})", [
+        ("id", "#", ""), ("objective", "Objective", ""), ("finding", "Finding", ""), ("software", "What the software does", ""),
+        ("where", "Where", ""), ("ok", "Code matches", "")], rows
+
+
+def clearance_plan_report(conn, start, end) -> Report:
+    from .intelligence import findings
+    return "Slow movers - clearance plan (research Objective 4)", [
+        ("name", "Product", ""), ("on_hand", "On hand", "num"), ("velocity_ratio", "Sales vs usual", "num"),
+        ("action", "Action", ""), ("partner", "Bundle partner", ""), ("bundle_price", "Bundle price", "money"),
+        ("normal_price", "Normal price", "money"), ("why", "Why", "")], findings.clearance_plan(conn)
+
+
 def shift_report(conn, start, end) -> Report:
     rows = [dict(r) for r in conn.execute(
         """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
@@ -564,6 +585,8 @@ CATALOG = {
     "voucher_money": ("Voucher money held", voucher_money_report, "dashboard.finance"),
     "jobs": ("Background jobs", jobs_report, "reports.view"),
     "research": ("Research results (all objectives, live data)", research_results_report, "reports.view"),
+    "research_findings": ("Research findings built into the software", research_findings_report, "reports.view"),
+    "clearance_plan": ("Slow movers - clearance plan", clearance_plan_report, "reports.view"),
     "waste": ("Waste and write-offs", waste_report, "reports.view"),
     "batch_outcomes": ("Batch outcomes (research)", batch_outcomes_report, "reports.view"),
     "stockouts": ("Out-of-stock days and lost sales", stockout_report, "reports.view"),

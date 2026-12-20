@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.9.0 (20 December 2026) - research findings built into the software
+
+The research is complete (25 months of Pack & Save sales). This release makes sure every finding is
+something the shop actually uses, and that the code cannot drift away from the thesis unnoticed.
+
+- `intelligence/findings.py`: the published findings (F1 forecasting, F1b slow movers, F1c intervals,
+  F2 urgency score, F3 bundles, F4 slow-mover clearance, F5 offline selling) with their numbers, the rule
+  the software follows, where it lives, and `verify()` - 10 checks that the running code still matches
+  (candidate models, nRMSE selection, Croston/SBA, urgency weights 0.5/0.3/0.2, Apriori 0.02/0.3/1.1,
+  clearance support 0.002 and profit-based choice, offline outbox). Shown first in Research Results and as
+  report "Research findings built into the software".
+- **Forecasting (F1b)**: the purchase list now lets Croston and SBA compete for intermittent products
+  (30%+ days without a sale), as the slow-mover result showed (Croston 0.4837 / SBA 0.4838 vs SARIMA 0.4852,
+  Holt-Winters 0.5221). `select_best_model` keeps the thesis candidates by default; the forecasting
+  algorithms themselves are unchanged. On the shop copy 13 of 79 products are intermittent and 10 of them
+  now get Croston or SBA.
+- **Expiry markdowns (F2)**: Promotions & Expiry -> "Create markdown offer" turns the ranked batch's
+  margin-positive discount into a live % offer that ends on the expiry date (refuses expired batches).
+- **Bundles (F3)**: Bundles -> "Create bundle offer" launches the selected Apriori bundle at its suggested
+  price for 14 days (never below cost).
+- **Slow-mover clearance (F4)**: Bundles -> "Slow movers" (and report "Slow movers - clearance plan"): each
+  slow mover with stock gets *bundle* (real fast-moving partner, suggested price, one-click offer),
+  *markdown* (expires within 14 days) or *hold* (no partner - no discount, because discounts raised revenue
+  but not profit, p = 0.3721). Products with no stock are skipped. Shop copy: 10 bundles, 1 markdown, 3 hold.
+- New permission checks use the existing "promotion.manage". Tests: `tests/test_findings_3_9.py`; 396 passed.
+
 ## 3.8.0 (20 December 2026) - research objectives evaluated automatically from live sales
 
 - `intelligence/research_monitor.py`: every week (and on "Run now") each thesis objective is re-evaluated

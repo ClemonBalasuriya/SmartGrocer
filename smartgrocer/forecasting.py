@@ -490,7 +490,7 @@ def nrmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 
 
 def rolling_origin_cv(series: pd.Series, conn: sqlite3.Connection | None = None, horizon: int = 7,
-                       n_folds: int = 3, min_train: int = 60) -> dict[str, float]:
+                       n_folds: int = 3, min_train: int = 60, registry: dict | None = None) -> dict[str, float]:
     """Average nRMSE per model across n_folds walk-forward folds.
     A model missing from the result was unavailable/failed on at least one fold.
     conn is accepted for signature compatibility but currently unused (the
@@ -502,14 +502,15 @@ def rolling_origin_cv(series: pd.Series, conn: sqlite3.Connection | None = None,
     if not origins:
         return {}
 
-    scores: dict[str, list[float]] = {name: [] for name in MODEL_REGISTRY}
+    registry = registry or MODEL_REGISTRY
+    scores: dict[str, list[float]] = {name: [] for name in registry}
     for origin in origins:
         train = series.iloc[:origin]
         test = series.iloc[origin:origin + horizon]
         if len(test) < horizon:
             continue
         exog = build_exog_variants(conn, train.index, test.index)
-        for name, fn in MODEL_REGISTRY.items():
+        for name, fn in registry.items():
             pred = fn(train, horizon, exog)
             if pred is None or len(pred) != horizon:
                 continue
@@ -519,8 +520,21 @@ def rolling_origin_cv(series: pd.Series, conn: sqlite3.Connection | None = None,
             if len(vals) == len(origins) and len(vals) > 0}
 
 
+# Research finding (Objective 1, slow-mover tier, full 25-month Pack & Save data):
+# Croston 0.4837 / SBA 0.4838 mean nRMSE, each best on 10 of 25 slow movers,
+# level with SARIMA (0.4852) and ahead of Holt-Winters (0.5221) - so for
+# intermittent products they belong among the candidates. A product counts
+# as intermittent when at least this share of its days had no sales.
+INTERMITTENT_ZERO_SHARE = 0.30
+
+
+def is_intermittent(series: pd.Series) -> bool:
+    return len(series) > 0 and float((series <= 0).mean()) >= INTERMITTENT_ZERO_SHARE
+
+
 def select_best_model(conn: sqlite3.Connection, product_id: int, horizon: int = 7,
-                       n_folds: int = 3, mask_unavailable: bool = False) -> dict:
+                       n_folds: int = 3, mask_unavailable: bool = False,
+                       include_intermittent: bool = False) -> dict:
     """Returns {model_scores, best_model, forecast (np.ndarray), series, anomalies}.
 
     mask_unavailable (3.2, default False so the thesis results are
@@ -549,7 +563,11 @@ def select_best_model(conn: sqlite3.Connection, product_id: int, horizon: int = 
             clean_series.loc[idx] = typical.loc[idx].fillna(0.0)
             result["unavailable_days"] = idx
 
-    scores = rolling_origin_cv(clean_series, conn, horizon=horizon, n_folds=n_folds)
+    registry = MODEL_REGISTRY
+    if include_intermittent and is_intermittent(clean_series):
+        # 3.9: research finding - Croston/SBA compete for slow, intermittent products
+        registry = {**MODEL_REGISTRY, **INTERMITTENT_MODEL_REGISTRY}
+    scores = rolling_origin_cv(clean_series, conn, horizon=horizon, n_folds=n_folds, registry=registry)
     result["model_scores"] = scores
     if not scores:
         # fall back to the one model that always works
@@ -561,7 +579,7 @@ def select_best_model(conn: sqlite3.Connection, product_id: int, horizon: int = 
     best_model = min(scores, key=scores.get)
     future_dates = pd.date_range(clean_series.index[-1] + timedelta(days=1), periods=horizon, freq="D")
     exog = build_exog_variants(conn, clean_series.index, future_dates)
-    pred = MODEL_REGISTRY[best_model](clean_series, horizon, exog)
+    pred = registry[best_model](clean_series, horizon, exog)
     if pred is None:  # extremely unlikely re-fit failure - fall back
         best_model = "Seasonal Naive"
         pred = forecast_seasonal_naive(clean_series, horizon)
@@ -591,7 +609,7 @@ def detect_anomalies(series: pd.Series, window: int = 14, z_thresh: float = 2.0)
 # --------------------------------------------------------------------------- #
 
 def generate_purchase_list(conn: sqlite3.Connection, horizon_days: int = 7,
-                           mask_unavailable: bool | None = None) -> list[dict]:
+                           mask_unavailable: bool | None = None, include_intermittent: bool = True) -> list[dict]:
     from .pos import get_stock_on_hand  # local import avoids a circular import at module load
     if mask_unavailable is None:   # the shop's setting (off by default)
         from .intelligence import availability
@@ -600,7 +618,8 @@ def generate_purchase_list(conn: sqlite3.Connection, horizon_days: int = 7,
     out = []
     products = conn.execute("SELECT * FROM products WHERE active=1").fetchall()
     for p in products:
-        result = select_best_model(conn, p["id"], horizon=horizon_days, mask_unavailable=mask_unavailable)
+        result = select_best_model(conn, p["id"], horizon=horizon_days, mask_unavailable=mask_unavailable,
+                                   include_intermittent=include_intermittent)
         forecast = result["forecast"]
         forecast_demand = float(np.sum(forecast)) if forecast is not None else None
         on_hand = get_stock_on_hand(conn, p["id"])

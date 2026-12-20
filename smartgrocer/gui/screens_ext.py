@@ -735,7 +735,9 @@ def open_research_results(screen) -> None:
     """All thesis objectives re-evaluated on the live shop data (weekly, or now)."""
     from ..intelligence import research_monitor
     conn = screen.conn
+    from ..intelligence import findings
     res = research_monitor.latest(conn)
+    show_text_report(screen, "Research findings in the software", findings.as_text())
     if res is not None:
         show_text_report(screen, "Research results", research_monitor.as_text(res))
     if res is None or messagebox.askyesno(
@@ -744,3 +746,74 @@ def open_research_results(screen) -> None:
         run_in_background(screen, lambda: _with_conn(screen, research_monitor.run),
                           lambda r: show_text_report(screen, "Research results", research_monitor.as_text(r)),
                           lambda e: messagebox.showerror("Research results", str(e)))
+
+
+# --------------------------------------------------------------------------- 3.9 research findings in use
+
+def open_clearance_plan(screen) -> None:
+    """Objective 4 for this shop: each slow mover and what the research says to do."""
+    from ..intelligence import findings
+    conn = screen.conn
+    d = _dialog(screen, "Slow Movers - Clearance Plan", 1000, 560)
+    ctk.CTkLabel(d, text="Research finding: bundling a slow mover with a fast seller beat discounting in 83% of cases; "
+                         "discounts raised revenue but not profit.", wraplength=950, justify="left",
+                 text_color=theme.TEXT_MUTED).pack(anchor="w", padx=16, pady=(10, 0))
+    tree = _table(d, ["Product", "On hand", "Sales vs usual", "Action", "Partner", "Bundle price", "Normal"],
+                  {"Product": 200, "On hand": 70, "Sales vs usual": 100, "Action": 80, "Partner": 190,
+                   "Bundle price": 90, "Normal": 80}, rows=12)
+    why = ctk.CTkLabel(d, text="Select a product to see why.", wraplength=950, justify="left")
+    why.pack(anchor="w", padx=16)
+    rows: dict[str, dict] = {}
+
+    def show_why(_e=None):
+        sel = tree.selection()
+        if sel and sel[0] in rows:
+            why.configure(text=rows[sel[0]]["why"])
+
+    tree.bind("<<TreeviewSelect>>", show_why)
+
+    def fill(plan):
+        tree_clear(tree)
+        rows.clear()
+        for r in plan:
+            iid = str(r["product_id"])
+            rows[iid] = r
+            tree_insert(tree, (r["name"], r["on_hand"], f"{r['velocity_ratio']:.0%}", r["action"], r["partner"],
+                               f"{r['bundle_price']:.2f}" if r["bundle_price"] else "",
+                               f"{r['normal_price']:.2f}" if r["normal_price"] else ""),
+                        tag="warning_7day" if r["action"] == "markdown" else None, iid=iid)
+        why.configure(text=f"{len(plan)} slow movers with stock. Select one to see why." if plan
+                      else "No slow movers with stock right now.")
+
+    def load():
+        why.configure(text="Working out the plan from your sales...")
+        run_in_background(d, lambda: _with_conn(screen, findings.clearance_plan), fill,
+                          lambda e: messagebox.showerror("Clearance plan", str(e), parent=d))
+
+    def make_offer():
+        sel = tree.selection()
+        r = rows.get(sel[0]) if sel else None
+        if r is None or r["action"] != "bundle":
+            messagebox.showinfo("Bundle", "Select a product whose action is 'bundle'.", parent=d)
+            return
+        if not _need(screen, "promotion.manage", d):
+            return
+        if not messagebox.askyesno("Bundle", f"{r['name']} + {r['partner']} for {r['bundle_price']:.2f} "
+                                             f"(normally {r['normal_price']:.2f}) for 14 days?", parent=d):
+            return
+        try:
+            rid = findings.bundle_offer(conn, [r["product_id"], r["partner_id"]], r["bundle_price"],
+                                        f"{r['name']} + {r['partner']}", created_by=_staff(screen))
+        except ValueError as e:
+            messagebox.showerror("Bundle", str(e), parent=d)
+            return
+        messagebox.showinfo("Bundle", f"Offer #{rid} is live at the till.", parent=d)
+
+    _buttons(d, [("Create bundle offer", make_offer, "primary"), ("Refresh", load, "secondary"),
+                 ("Close", d.destroy, "secondary")])
+    load()
+
+
+def open_findings(screen) -> None:
+    from ..intelligence import findings
+    show_text_report(screen, "Research findings in the software", findings.as_text())

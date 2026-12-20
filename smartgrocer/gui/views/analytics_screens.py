@@ -53,6 +53,8 @@ class PromotionsScreen(BaseScreen):
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.pack(fill="x", padx=12)
         styled_button(top, "Refresh", self.refresh, kind="secondary").pack(side="left")
+        # 3.9 research finding F2: launch the margin-positive markdown as a real offer
+        styled_button(top, "Create markdown offer", self.create_markdown).pack(side="left", padx=(8, 0))
         legend = ctk.CTkFrame(top, fg_color="transparent")
         legend.pack(side="left", padx=20)
         for label, color in [("Overdue", theme.ALERT_COLORS["overdue"]),
@@ -78,12 +80,34 @@ class PromotionsScreen(BaseScreen):
     def refresh(self):
         rows = promotions.compute_promotions(self.conn)
         tree_clear(self.tree)
+        self._rows = {}
         for r in rows:
+            self._rows[str(r["batch_id"])] = r
             tree_insert(self.tree, (
                 r["name"], f"{r['qty_remaining']:.0f}", r["expiry_date"], r["days_to_expiry"],
                 r["alert_tier"] or "-", r["urgency"], f"{r['suggested_discount_pct']}%",
                 f"{r['suggested_price']:.2f}", r["projected_clearance_date"] or "-",
-            ), tag=r["alert_tier"])
+            ), tag=r["alert_tier"], iid=str(r["batch_id"]))
+
+    def create_markdown(self):
+        from ...intelligence import findings
+        if not permissions_module.can(self.conn, self.app.current_staff_id, "promotion.manage"):
+            messagebox.showwarning("Markdown", "You don't have permission to create promotions.")
+            return
+        sel = self.tree.selection()
+        row = getattr(self, "_rows", {}).get(sel[0]) if sel else None
+        if row is None:
+            messagebox.showinfo("Markdown", "Select a batch first.")
+            return
+        if not messagebox.askyesno("Create markdown offer",
+                                   f"{row['name']}: {row['suggested_discount_pct']}% off until {row['expiry_date']}?"):
+            return
+        try:
+            rid = findings.markdown_offer(self.conn, row, created_by=self.app.current_staff_id)
+        except ValueError as e:
+            messagebox.showerror("Markdown", str(e))
+            return
+        messagebox.showinfo("Markdown", f"Offer #{rid} is live at the till. Change or stop it under Offers.")
 
 
 # --------------------------------------------------------------------------- #
@@ -227,6 +251,9 @@ class BundlesScreen(BaseScreen):
         top.pack(fill="x", padx=12)
         self.compute_btn = styled_button(top, "Compute Bundles", self.compute)
         self.compute_btn.pack(side="left")
+        # 3.9 research findings F3/F4: launch a bundle, and the slow-mover clearance plan
+        styled_button(top, "Create bundle offer", self.create_bundle, kind="secondary").pack(side="left", padx=(8, 0))
+        styled_button(top, "Slow movers", self.open_clearance, kind="secondary").pack(side="left", padx=(8, 0))
         self.status_label = ctk.CTkLabel(
             top, text="min support 2%, min confidence 30%, min lift 1.1 — ranked by real profit potential",
             text_color=theme.TEXT_MUTED)
@@ -260,11 +287,13 @@ class BundlesScreen(BaseScreen):
         def on_done(rows):
             self.compute_btn.configure(state="normal")
             tree_clear(self.tree)
-            for r in rows:
+            self._rows = {}
+            for i, r in enumerate(rows):
+                self._rows[str(i)] = r
                 bundle_name = " + ".join(r["antecedent"] + r["consequent"])
                 tree_insert(self.tree, (bundle_name, r["co_occurrences"], r["confidence"], r["lift"],
                                          f"{r['bundle_price_lkr']:.2f}", f"{r['savings_lkr']:.2f}",
-                                         f"{r['realized_profit_lkr']:,.2f}"))
+                                         f"{r['realized_profit_lkr']:,.2f}"), iid=str(i))
             self.status_label.configure(
                 text=f"{len(rows)} bundle recommendations, ranked by real profit potential (highest first)")
 
@@ -273,4 +302,34 @@ class BundlesScreen(BaseScreen):
             messagebox.showerror("Bundle computation failed", str(err))
 
         run_in_background(self, work, on_done, on_error)
+
+    def create_bundle(self):
+        from ...intelligence import findings
+        if not permissions_module.can(self.conn, self.app.current_staff_id, "promotion.manage"):
+            messagebox.showwarning("Bundle", "You don't have permission to create promotions.")
+            return
+        sel = self.tree.selection()
+        r = getattr(self, "_rows", {}).get(sel[0]) if sel else None
+        if r is None:
+            messagebox.showinfo("Bundle", "Compute bundles and select one first.")
+            return
+        codes = r.get("item_codes") or []
+        ids = [row[0] for row in (self.conn.execute("SELECT id FROM products WHERE code=?", (c,)).fetchone()
+                                  for c in codes) if row]
+        name = " + ".join(r["antecedent"] + r["consequent"])
+        if not messagebox.askyesno("Create bundle offer",
+                                   f"{name} for {r['bundle_price_lkr']:.2f} (normally {r['sum_price_lkr']:.2f}) "
+                                   f"for 14 days?"):
+            return
+        try:
+            rid = findings.bundle_offer(self.conn, ids, r["bundle_price_lkr"], name,
+                                        created_by=self.app.current_staff_id)
+        except ValueError as e:
+            messagebox.showerror("Bundle", str(e))
+            return
+        messagebox.showinfo("Bundle", f"Offer #{rid} is live at the till. Change or stop it under Offers.")
+
+    def open_clearance(self):
+        from .. import screens_ext
+        screens_ext.open_clearance_plan(self)
 
