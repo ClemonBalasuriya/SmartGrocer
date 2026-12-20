@@ -64,12 +64,12 @@ def _next_grn_no(conn) -> str:
 def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_method: str = "cash",
                      supplier_invoice_no: str = "", staff_id: int | None = None, cheque_number: str = "",
                      cheque_date: str | None = None, note: str = "", po_id: int | None = None,
-                     commit: bool = True) -> int:
+                     commit: bool = True, supplier_invoice_amount: float | None = None) -> int:
     """lines: [{"product_id", "qty", "cost_price", "expiry_date" (optional), "mfg_date" (optional)}].
     Returns the purchase id. The same supplier invoice number can't be
     entered twice for one supplier (3.0)."""
-    if payment_method not in ("cash", "credit", "cheque"):
-        raise ValueError("Payment must be cash, credit or cheque.")
+    if payment_method not in ("cash", "credit", "cheque", "consignment"):
+        raise ValueError("Payment must be cash, credit, cheque or consignment.")
     if not lines:
         raise ValueError("Add at least one item to the delivery.")
     if suppliers_module.get_supplier(conn, supplier_id) is None:
@@ -95,14 +95,14 @@ def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_metho
     total = m.total(m.mul(c[1], c[2]) for c in clean)
     try:
         return _write_purchase(conn, supplier_id, clean, total, payment_method, inv_no, staff_id, cheque_number,
-                               cheque_date, note, po_id, commit)
+                               cheque_date, note, po_id, commit, supplier_invoice_amount)
     except BaseException:
         conn.rollback()
         raise
 
 
 def _write_purchase(conn, supplier_id, clean, total, payment_method, supplier_invoice_no, staff_id, cheque_number,
-                    cheque_date, note, po_id, commit) -> int:
+                    cheque_date, note, po_id, commit, supplier_invoice_amount=None) -> int:
     """All lines of one delivery are saved together or not at all (3.0)."""
     grn_no = _next_grn_no(conn)
     now = datetime.now().isoformat(timespec="seconds")
@@ -122,7 +122,7 @@ def _write_purchase(conn, supplier_id, clean, total, payment_method, supplier_in
         batch_id = pos_module.receive_stock(
             conn, product_id=product_id, qty=qty, cost_price=cost, expiry_date=expiry,
             supplier_id=supplier_id, batch_no=grn_no,
-            payment_method="credit" if payment_method == "credit" else "cash", commit=False,
+            payment_method=payment_method if payment_method in ("credit", "consignment") else "cash", commit=False,
             mfg_date=mfg, expiry_period_days=period, lot_no=lot, expiry_source=src, marked_price=marked,
         )
         first_batch = first_batch or batch_id
@@ -139,6 +139,10 @@ def _write_purchase(conn, supplier_id, clean, total, payment_method, supplier_in
         )
     if po_id is not None:
         conn.execute("UPDATE purchases SET po_id=? WHERE id=?", (po_id, purchase_id))
+    if supplier_invoice_amount not in (None, ""):
+        # 3.4: the total printed on the supplier's invoice, checked against what was received (finance.py)
+        conn.execute("UPDATE purchases SET supplier_invoice_amount=? WHERE id=?",
+                     (m.money(supplier_invoice_amount), purchase_id))
     if commit:
         conn.commit()
     return purchase_id

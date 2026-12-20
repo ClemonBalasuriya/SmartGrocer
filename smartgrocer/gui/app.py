@@ -112,6 +112,14 @@ class SmartGrocerApp(ctk.CTk):
         self.logged_in = False
         self.mobile_scan_server = None
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # 3.4: crash recovery - did the last run end normally? (reliability.py)
+        try:
+            from .. import reliability
+            self._previous_run = reliability.start_run(self.data_dir_for_recovery())
+        except Exception:  # noqa: BLE001
+            self._previous_run = None
+        if self._previous_run is not None:
+            self.after(2500, self._crash_recovery_check)
         self._schedule_offline_sync_check()
         self.after(5_000, self._auto_backup_tick)  # first check shortly after start-up
         self.customer_display = None
@@ -763,6 +771,36 @@ class SmartGrocerApp(ctk.CTk):
         except Exception:
             logging.getLogger("smartgrocer").exception("first-run wizard")
 
+    def data_dir_for_recovery(self):
+        return db.ensure_output_dir() / "recovery"
+
+    def _crash_recovery_check(self):
+        """The last run ended without closing normally (power cut, crash).
+        Check the database and offer the bill that was being rung up."""
+        from .. import reliability
+        lines = ["SmartGrocer did not close normally last time (power cut or crash)."]
+        if self.till_config["mode"] != "client":
+            try:
+                h = reliability.health_check(self.conn)
+                lines.append("Database check: " + ("OK - nothing was lost." if h["ok"] else
+                             f"PROBLEM ({h}) - make a backup now and call support."))
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"Database check could not run: {e}")
+        saved = reliability.load_cart(self.data_dir_for_recovery())
+        if saved:
+            n = len(saved["cart"])
+            if messagebox.askyesno("Recovered after an unexpected shutdown", "\n".join(lines) + (
+                    f"\n\nA bill with {n} item(s) was being rung up (saved {saved['saved'][:16]}). "
+                    "It was NOT completed. Put it back in the till?")):
+                pos_frame = self.frames.get("pos")
+                if pos_frame is not None:
+                    pos_frame.cart = saved["cart"]
+                    pos_frame.refresh_cart()
+            else:
+                reliability.clear_cart(self.data_dir_for_recovery())
+        else:
+            messagebox.showinfo("Recovered after an unexpected shutdown", "\n".join(lines))
+
     def _auto_backup_tick(self):
         """Daily automatic backup of this PC's own database (Main Till or a
         standalone till - a Cashier Till's data lives on the Main Till).
@@ -772,7 +810,21 @@ class SmartGrocerApp(ctk.CTk):
             backup_dir = db.ensure_output_dir() / "backups"
 
             def work():
-                return reports.auto_backup_if_due(db_path, backup_dir)
+                from .. import reliability   # 3.4: every job's outcome is recorded (Network -> Background Jobs)
+                c = db.get_conn(db_path, check_same_thread=False)
+                try:
+                    with reliability.track(c, "Daily backup"):
+                        path = reports.auto_backup_if_due(db_path, backup_dir)
+                    if reliability.backup_check_due(c):
+                        with reliability.track(c, "Weekly backup restore check"):
+                            latest = reliability.latest_backup(backup_dir)
+                            if latest is not None:
+                                res = reliability.verify_backup(latest, c)
+                                if not res["ok"]:
+                                    raise RuntimeError(f"backup {latest.name} failed the restore check: {res['detail']}")
+                    return path
+                finally:
+                    c.close()
 
             def failed(error):
                 messagebox.showwarning(
@@ -785,19 +837,28 @@ class SmartGrocerApp(ctk.CTk):
             def analytics_work():
                 # Overnight-style refresh of the dashboard's research results (only if older than ~20h).
                 from ..dashboard import analytics
-                return analytics.refresh_if_stale(db_path)
+                from .. import reliability
+                c = db.get_conn(db_path, check_same_thread=False)
+                try:
+                    with reliability.track(c, "Research results refresh"):
+                        return analytics.refresh_if_stale(db_path)
+                finally:
+                    c.close()
             screens.run_in_background(self, analytics_work, lambda _r: None, lambda _e: None)
 
             def loyalty_work():
                 # 3.0: keep Silver/Gold/Platinum up to date and give today's birthday points
                 # (own connection - this runs off the main thread).
                 from .. import loyalty
+                from .. import crm, reliability
                 c = db.get_conn(db_path, check_same_thread=False)
                 try:
-                    loyalty.refresh_tiers(c)
-                    from ..intelligence import personal_offers   # 3.1: only if the Owner switched it on
-                    personal_offers.auto_generate_if_due(c)
-                    return loyalty.birthday_rewards(c)
+                    with reliability.track(c, "Loyalty, offers and referrals"):
+                        loyalty.refresh_tiers(c)
+                        from ..intelligence import personal_offers   # 3.1: only if the Owner switched it on
+                        personal_offers.auto_generate_if_due(c)
+                        crm.reward_referrals(c)   # 3.4
+                        return loyalty.birthday_rewards(c)
                 finally:
                     c.close()
             screens.run_in_background(self, loyalty_work, lambda _r: None,
@@ -851,6 +912,11 @@ class SmartGrocerApp(ctk.CTk):
         try:
             self.conn.close()
         except Exception:
+            pass
+        try:   # 3.4: normal exit - no crash-recovery prompt next time
+            from .. import reliability
+            reliability.end_run(self.data_dir_for_recovery())
+        except Exception:  # noqa: BLE001
             pass
         self.destroy()
 

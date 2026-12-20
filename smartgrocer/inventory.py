@@ -20,7 +20,7 @@ from datetime import date, datetime
 from . import ledger
 from . import money as m
 
-WRITE_OFF_REASONS = ("expired", "damaged", "spoiled", "theft", "other")
+WRITE_OFF_REASONS = ("expired", "damaged", "spoiled", "theft", "missing", "other")  # 3.4: missing
 
 
 def _fifo(conn, product_id: int):

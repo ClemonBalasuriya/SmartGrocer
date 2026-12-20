@@ -524,13 +524,15 @@ def receive_stock(
     expiry_date, expiry_source = expiry_module.resolve(
         conn, product, expiry_date=expiry_date, mfg_date=mfg_date, period_days=expiry_period_days,
         source_hint=expiry_source)
-    if payment_method not in ("cash", "cheque", "credit"):
+    if payment_method not in ("cash", "cheque", "credit", "consignment"):
         raise ValueError(f"Unknown payment method: {payment_method}")
     if payment_method != "cash" and supplier_id is None:
-        raise ValueError("A cheque or credit purchase needs a supplier selected - who is it owed to?")
+        raise ValueError("A cheque, credit or consignment delivery needs a supplier selected - who is it owed to?")
 
     batch_no = batch_no or f"GRN-MANUAL-{datetime.now().date().isoformat()}"
-    payment_status = "credit" if payment_method == "credit" else "paid"
+    # 3.4: consignment stock belongs to the supplier until sold (stock_ext.py) -
+    # nothing is owed at receiving.
+    payment_status = {"credit": "credit", "consignment": "consignment"}.get(payment_method, "paid")
     cur = conn.execute(
         """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
            received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref,
@@ -541,7 +543,7 @@ def receive_stock(
          _clean_marked(marked_price)),
     )
     batch_id = cur.lastrowid
-    if supplier_id is not None and payment_method != "cash":
+    if supplier_id is not None and payment_method not in ("cash", "consignment"):
         suppliers_module.record_purchase_payment(
             conn, supplier_id=supplier_id, batch_id=batch_id, amount=qty * cost_price,
             method=payment_method, cheque_number=cheque_number, cheque_date=cheque_date, commit=commit,
@@ -1051,6 +1053,8 @@ def create_invoice(
     # VAT-inclusive prices (normal retail) the total doesn't change; with
     # exclusive prices the VAT is added on top of the lines.
     sold_at = sold_at or datetime.now().isoformat(timespec="seconds")
+    from . import finance
+    finance.assert_open(conn, sold_at, "This sale")   # 3.4: closed periods can't change
     terminal = terminal or THIS_TERMINAL
     line_tax, tax_added, prices_include_vat = tax_module.line_taxes(
         conn, item_rows, {p["id"]: p for p, _, _ in plan}, sold_at)
@@ -1237,6 +1241,8 @@ def void_invoice(conn: sqlite3.Connection, invoice_id: int, staff_id: int | None
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
     if inv is None or inv["voided"]:
         return
+    from . import finance
+    finance.assert_open(conn, inv["datetime"], "This bill")   # 3.4
     items = conn.execute("SELECT * FROM invoice_items WHERE invoice_id=?", (invoice_id,)).fetchall()
     returned = conn.execute(
         "SELECT product_id, batch_id, COALESCE(SUM(qty),0) q FROM returns WHERE invoice_id=? GROUP BY product_id, batch_id",

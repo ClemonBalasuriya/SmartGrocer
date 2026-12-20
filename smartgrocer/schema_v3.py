@@ -231,6 +231,123 @@ CREATE TABLE IF NOT EXISTS shelf_signals (
 );
 CREATE INDEX IF NOT EXISTS idx_shelf_signals_open ON shelf_signals(product_id, resolved_at);
 
+-- 3.4: stock in other places (store room, warehouse); the shop floor holds the rest (stock_ext.py)
+CREATE TABLE IF NOT EXISTS stock_locations (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    name    TEXT NOT NULL UNIQUE,
+    kind    TEXT NOT NULL DEFAULT 'store',
+    active  INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS stock_location_qty (
+    product_id   INTEGER NOT NULL REFERENCES products(id),
+    location_id  INTEGER NOT NULL REFERENCES stock_locations(id),
+    qty          REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (product_id, location_id)
+);
+CREATE TABLE IF NOT EXISTS stock_transfers (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    at                TEXT NOT NULL,
+    product_id        INTEGER NOT NULL REFERENCES products(id),
+    from_location_id  INTEGER REFERENCES stock_locations(id),
+    to_location_id    INTEGER REFERENCES stock_locations(id),
+    qty               REAL NOT NULL,
+    staff_id          INTEGER REFERENCES staff(id),
+    note              TEXT
+);
+-- 3.4: customer orders that reserve stock
+CREATE TABLE IF NOT EXISTS customer_orders (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id  INTEGER REFERENCES customers(id),
+    created_at   TEXT NOT NULL,
+    due_date     TEXT,
+    status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','fulfilled','cancelled')),
+    note         TEXT,
+    staff_id     INTEGER REFERENCES staff(id),
+    closed_at    TEXT,
+    invoice_id   INTEGER REFERENCES invoices(id)
+);
+CREATE TABLE IF NOT EXISTS customer_order_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES customer_orders(id),
+    product_id  INTEGER NOT NULL REFERENCES products(id),
+    qty         REAL NOT NULL
+);
+-- 3.4: paying suppliers for consignment stock that has been sold
+CREATE TABLE IF NOT EXISTS consignment_settlements (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    supplier_id  INTEGER NOT NULL REFERENCES suppliers(id),
+    amount       REAL NOT NULL,
+    method       TEXT NOT NULL,
+    at           TEXT NOT NULL,
+    staff_id     INTEGER REFERENCES staff(id),
+    note         TEXT
+);
+-- 3.4: money actually paid in by the bank / card company / LankaQR provider (finance.py)
+CREATE TABLE IF NOT EXISTS payment_settlements (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    method           TEXT NOT NULL,
+    period_from      TEXT NOT NULL,
+    period_to        TEXT NOT NULL,
+    amount_received  REAL NOT NULL,
+    fees             REAL NOT NULL DEFAULT 0,
+    reference        TEXT,
+    at               TEXT NOT NULL,
+    staff_id         INTEGER REFERENCES staff(id),
+    note             TEXT
+);
+-- 3.4: closed accounting periods - nothing dated inside them can change
+CREATE TABLE IF NOT EXISTS financial_periods (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    period_from    TEXT NOT NULL,
+    period_to      TEXT NOT NULL,
+    closed_at      TEXT NOT NULL,
+    closed_by      INTEGER REFERENCES staff(id),
+    note           TEXT,
+    reopened_at    TEXT,
+    reopened_by    INTEGER REFERENCES staff(id),
+    reopen_reason  TEXT
+);
+-- 3.4: customer feedback (crm.py)
+CREATE TABLE IF NOT EXISTS customer_feedback (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id  INTEGER REFERENCES customers(id),
+    invoice_id   INTEGER REFERENCES invoices(id),
+    rating       INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    topic        TEXT,
+    comment      TEXT,
+    at           TEXT NOT NULL,
+    staff_id     INTEGER REFERENCES staff(id)
+);
+-- 3.4: voucher balance changes wait for the Owner's approval
+CREATE TABLE IF NOT EXISTS voucher_adjustments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id    INTEGER NOT NULL REFERENCES vouchers(id),
+    amount_change REAL NOT NULL,
+    reason        TEXT NOT NULL,
+    requested_by  INTEGER REFERENCES staff(id),
+    requested_at  TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    decided_by    INTEGER REFERENCES staff(id),
+    decided_at    TEXT
+);
+-- 3.4: background jobs and backup restore checks (reliability.py)
+CREATE TABLE IF NOT EXISTS task_runs (
+    name        TEXT PRIMARY KEY,
+    last_start  TEXT,
+    last_end    TEXT,
+    last_ok     INTEGER,
+    last_error  TEXT,
+    runs        INTEGER NOT NULL DEFAULT 0,
+    failures    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS backup_checks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    at           TEXT NOT NULL,
+    backup_file  TEXT NOT NULL,
+    ok           INTEGER NOT NULL,
+    detail       TEXT
+);
+
 -- Phase 9: hardware / deployment settings, one row per key
 CREATE TABLE IF NOT EXISTS app_settings (
     key    TEXT PRIMARY KEY,
@@ -272,7 +389,13 @@ COLUMNS = [
     ("stock_batches", "lot_no", "TEXT"),
     ("waste_events", "found_by", "TEXT"),
     # 3.3: price printed on the packs of a batch (MRP) - the till never charges more
-    ("stock_batches", "marked_price", "REAL"),       # 'staff' (write-off) or 'expiry_check' (3.2)
+    ("stock_batches", "marked_price", "REAL"),
+    # 3.4
+    ("purchases", "supplier_invoice_amount", "REAL"),
+    ("customers", "referred_by", "INTEGER"),
+    ("customers", "whatsapp_consent", "INTEGER NOT NULL DEFAULT 0"),
+    ("vouchers", "batch_ref", "TEXT"),
+    ("vouchers", "company", "TEXT"),       # 'staff' (write-off) or 'expiry_check' (3.2)
     # Phase 6
     ("customers", "category", "TEXT"),
     ("customers", "member_code", "TEXT"),

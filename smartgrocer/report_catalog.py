@@ -269,6 +269,161 @@ def shelf_check_report(conn, start, end) -> Report:
                            ("oldest_expiry", "Oldest expiry", ""), ("why", "Why", "")], rows
 
 
+# ---- 3.4 ----------------------------------------------------------------
+
+def _cols(spec):
+    return [(k, label, kind) for k, label, kind in spec]
+
+
+def customer_ageing_report(conn, start, end) -> Report:
+    from . import finance
+    return "Customers who owe (ageing)", _cols([
+        ("customer", "Customer", ""), ("phone", "Phone", ""), ("owed", "Owed", "money"), ("0-30 days", "0-30 days", "money"),
+        ("31-60 days", "31-60", "money"), ("61-90 days", "61-90", "money"), ("over 90 days", "90+", "money"),
+        ("overdue", "Overdue", "money"), ("oldest_unpaid", "Oldest unpaid", "")]), finance.customer_ageing(conn)
+
+
+def supplier_ageing_report(conn, start, end) -> Report:
+    from . import finance
+    return "What the shop owes suppliers (ageing)", _cols([
+        ("supplier", "Supplier", ""), ("owed", "Owed", "money"), ("0-30 days", "0-30 days", "money"),
+        ("31-60 days", "31-60", "money"), ("61-90 days", "61-90", "money"), ("over 90 days", "90+", "money"),
+        ("consignment_owed", "Consignment", "money")]), finance.supplier_ageing(conn)
+
+
+def supplier_invoice_report(conn, start, end) -> Report:
+    from . import finance
+    return "Supplier invoice check", _cols([
+        ("received_at", "Received", ""), ("supplier", "Supplier", ""), ("grn_no", "GRN", ""),
+        ("supplier_invoice_no", "Their invoice", ""), ("supplier_invoice_amount", "Invoice total", "money"),
+        ("total", "Goods received", "money"), ("difference", "Difference", "money"), ("status", "Status", "")]), \
+        finance.supplier_invoice_check(conn, start, end)
+
+
+def settlement_report(conn, start, end) -> Report:
+    from . import finance
+    return "Card / bank / LankaQR settlements", _cols([
+        ("method", "Method", ""), ("period_from", "From", ""), ("period_to", "To", ""),
+        ("amount_received", "Paid in", "money"), ("fees", "Fees", "money"), ("till_takings", "Till takings", "money"),
+        ("difference", "Difference", "money"), ("status", "Status", "")]), finance.settlement_check(conn)
+
+
+def cash_alert_report(conn, start, end) -> Report:
+    from . import finance
+    return "Cash count differences", _cols([
+        ("at", "When", ""), ("kind", "Count", ""), ("staff", "Staff", ""), ("expected_cash", "Expected", "money"),
+        ("counted_cash", "Counted", "money"), ("variance", "Difference", "money"),
+        ("repeat_shortages", "Shortages by this person", "int")]), finance.cash_discrepancies(conn, days=365)
+
+
+def valuation_report(conn, start, end) -> Report:
+    from . import stock_ext
+    return "Stock valuation (batch cost and weighted average)", _cols([
+        ("code", "Code", ""), ("name", "Item", ""), ("qty", "Qty", "num"), ("fifo_value", "Batch cost value", "money"),
+        ("avg_cost", "Average cost", "money"), ("wac_value", "Weighted average value", "money")]), stock_ext.valuation(conn)
+
+
+def consignment_report(conn, start, end) -> Report:
+    from . import stock_ext
+    return "Consignment stock", _cols([
+        ("supplier", "Supplier", ""), ("sold_at_cost", "Sold (cost)", "money"), ("paid", "Paid", "money"),
+        ("owed", "Owed", "money"), ("stock_in_shop_at_cost", "Still in shop", "money")]), stock_ext.consignment_balance(conn)
+
+
+def orders_report(conn, start, end) -> Report:
+    from . import stock_ext
+    rows = stock_ext.open_orders(conn)
+    for r in rows:
+        r["items_text"] = ", ".join(f"{i['name_en']} x{i['qty']:g}" for i in r.pop("items"))
+    return "Open customer orders (reserved stock)", _cols([
+        ("id", "#", "int"), ("customer", "Customer", ""), ("due_date", "Due", ""), ("items_text", "Items", ""),
+        ("note", "Note", "")]), rows
+
+
+def profitability_report(conn, start, end) -> Report:
+    from .intelligence import insights_ext
+    return "Product profitability ranking", _cols([
+        ("rank", "#", "int"), ("name", "Item", ""), ("category", "Category", ""), ("units", "Units", "num"),
+        ("sales", "Sales", "money"), ("gross_profit", "Gross profit", "money"), ("margin_pct", "Margin %", "num"),
+        ("share_of_profit_pct", "Share of profit %", "num")]), insights_ext.profitability(conn, start, end)
+
+
+def price_sensitivity_report(conn, start, end) -> Report:
+    from .intelligence import insights_ext
+    return "Price sensitivity (after the shop's own price changes)", _cols([
+        ("date", "Changed", ""), ("name", "Item", ""), ("old_price", "Old", "money"), ("new_price", "New", "money"),
+        ("daily_units_before", "Units/day before", "num"), ("daily_units_after", "Units/day after", "num"),
+        ("elasticity", "Elasticity", "num"), ("reading", "Meaning", "")]), insights_ext.price_sensitivity(conn)
+
+
+def reorder_cash_report(conn, start, end) -> Report:
+    from .intelligence import insights_ext
+    plan = insights_ext.reorder_cash_plan(conn, 7)
+    rows = plan["lines"] + [{"name": f"TOTAL ({s})", "value": v} for s, v in plan["by_supplier"].items()]
+    return "Reorder for next week - money needed", _cols([
+        ("name", "Item", ""), ("qty", "Qty", "num"), ("unit_cost", "Cost each", "money"), ("value", "Money", "money"),
+        ("supplier", "Supplier", "")]), rows
+
+
+def customer_value_report(conn, start, end) -> Report:
+    from .intelligence import insights_ext
+    return "Customer lifetime value", _cols([
+        ("customer", "Customer", ""), ("first_purchase", "First", ""), ("last_purchase", "Last", ""),
+        ("visits", "Visits", "int"), ("lifetime_spend", "Spent so far", "money"), ("avg_basket", "Avg bill", "money"),
+        ("visits_per_month", "Visits/month", "num"), ("next_12m_estimate", "Next 12 months (est.)", "money")]), \
+        insights_ext.customer_value(conn)
+
+
+def retention_report(conn, start, end) -> Report:
+    from .intelligence import insights_ext
+    cols = [("cohort", "First month", ""), ("customers", "Customers", "int")] + \
+           [(f"m{k}", f"Back after {k} mo %", "num") for k in range(1, 7)]
+    return "Customer retention (cohorts)", cols, insights_ext.retention(conn)
+
+
+def feedback_report(conn, start, end) -> Report:
+    from . import crm
+    return "Customer feedback", _cols([
+        ("topic", "Topic", ""), ("n", "Answers", "int"), ("avg_rating", "Average (1-5)", "num"),
+        ("unhappy", "Unhappy (1-2)", "int")]), crm.feedback_summary(conn, start, end)
+
+
+def referral_report(conn, start, end) -> Report:
+    from . import crm
+    return "Referrals", _cols([("name", "Customer", ""), ("referred", "Referred", "int"),
+                               ("bought", "Of whom bought", "int")]), crm.referral_summary(conn)
+
+
+def voucher_money_report(conn, start, end) -> Report:
+    from . import crm
+    return "Voucher money held (by holder)", _cols([
+        ("holder", "Holder", ""), ("batch", "Batch", ""), ("vouchers", "Vouchers", "int"),
+        ("outstanding", "Outstanding", "money"), ("first_expiry", "First expiry", "")]), crm.voucher_liability_detail(conn)
+
+
+def sscl_report(conn, start, end) -> Report:
+    from . import finance
+    d = date.fromisoformat(start[:10])
+    rows = []
+    y, q = d.year, (d.month - 1) // 3 + 1
+    while date(y, 3 * q - 2, 1).isoformat() < end[:10]:
+        rows.append(finance.sscl_estimate(conn, y, q))
+        q += 1
+        if q == 5:
+            y, q = y + 1, 1
+    return "SSCL estimate (confirm with your accountant)", _cols([
+        ("quarter", "Quarter", ""), ("turnover", "Turnover", "money"), ("liable_share_pct", "Liable %", "num"),
+        ("liable_turnover", "Liable turnover", "money"), ("rate_pct", "Rate %", "num"),
+        ("estimated_levy", "Estimated levy", "money")]), rows
+
+
+def jobs_report(conn, start, end) -> Report:
+    from . import reliability
+    return "Background jobs", _cols([
+        ("name", "Job", ""), ("last_start", "Last start", ""), ("last_end", "Last end", ""), ("last_ok", "OK", "int"),
+        ("runs", "Runs", "int"), ("failures", "Failures", "int"), ("last_error", "Last error", "")]), reliability.task_status(conn)
+
+
 def shift_report(conn, start, end) -> Report:
     rows = [dict(r) for r in conn.execute(
         """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
@@ -380,6 +535,24 @@ CATALOG = {
     "forecast": ("Demand forecast", forecast_report, "reports.view"),
     "expired_stock": ("Expired stock - remove from shelf", expired_stock_report, "reports.view"),
     "shelf_check": ("Shelf check (older packs, two prices)", shelf_check_report, "reports.view"),
+    "customer_ageing": ("Customers who owe (ageing)", customer_ageing_report, "dashboard.finance"),
+    "supplier_ageing": ("What we owe suppliers (ageing)", supplier_ageing_report, "dashboard.finance"),
+    "supplier_invoices": ("Supplier invoice check", supplier_invoice_report, "dashboard.finance"),
+    "settlements": ("Card / bank / LankaQR settlements", settlement_report, "dashboard.finance"),
+    "cash_alerts": ("Cash count differences", cash_alert_report, "dashboard.finance"),
+    "sscl": ("SSCL estimate", sscl_report, "dashboard.finance"),
+    "valuation": ("Stock valuation (FIFO and average cost)", valuation_report, "dashboard.finance"),
+    "consignment": ("Consignment stock", consignment_report, "reports.view"),
+    "orders": ("Open customer orders", orders_report, "reports.view"),
+    "profitability": ("Product profitability ranking", profitability_report, "dashboard.finance"),
+    "price_sensitivity": ("Price sensitivity", price_sensitivity_report, "reports.view"),
+    "reorder_cash": ("Reorder next week - money needed", reorder_cash_report, "reports.view"),
+    "customer_value": ("Customer lifetime value", customer_value_report, "reports.view"),
+    "retention": ("Customer retention", retention_report, "reports.view"),
+    "feedback": ("Customer feedback", feedback_report, "reports.view"),
+    "referrals": ("Referrals", referral_report, "reports.view"),
+    "voucher_money": ("Voucher money held", voucher_money_report, "dashboard.finance"),
+    "jobs": ("Background jobs", jobs_report, "reports.view"),
     "waste": ("Waste and write-offs", waste_report, "reports.view"),
     "batch_outcomes": ("Batch outcomes (research)", batch_outcomes_report, "reports.view"),
     "stockouts": ("Out-of-stock days and lost sales", stockout_report, "reports.view"),

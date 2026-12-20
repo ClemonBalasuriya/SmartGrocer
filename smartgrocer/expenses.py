@@ -82,6 +82,8 @@ def add_expense(conn, *, category: str, amount: float, description: str = "", pa
         raise ValueError(f"Unknown expense category: {category}")
     expense_date = expense_date or date.today().isoformat()
     datetime.strptime(expense_date, "%Y-%m-%d")  # ValueError if malformed
+    from . import finance
+    finance.assert_open(conn, expense_date, "This expense")   # 3.4: closed periods can't change
     cur = conn.execute(
         """INSERT INTO expenses (uuid, expense_date, category_id, amount, description, paid_from, staff_id, created_at)
            VALUES (?,?,?,?,?,?,?,?)""",
@@ -95,6 +97,10 @@ def add_expense(conn, *, category: str, amount: float, description: str = "", pa
 def void_expense(conn, expense_id: int, *, staff_id: int | None, reason: str) -> None:
     if not (reason or "").strip():
         raise ValueError("Give a reason for cancelling this expense.")
+    row = conn.execute("SELECT expense_date FROM expenses WHERE id=?", (expense_id,)).fetchone()
+    if row is not None:
+        from . import finance
+        finance.assert_open(conn, row["expense_date"], "This expense")   # 3.4
     cur = conn.execute(
         "UPDATE expenses SET voided=1, void_reason=?, voided_by=? WHERE id=? AND voided=0",
         (reason.strip(), staff_id, expense_id),

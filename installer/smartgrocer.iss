@@ -1,7 +1,7 @@
 ; Inno Setup script for the SmartGrocer Windows installer (see build_windows.bat).
 ; Installs the program to Program Files. The shop's data stays in
 ; %LOCALAPPDATA%\SmartGrocer and is never touched by installing, updating or uninstalling.
-#define AppVersion "3.3.0"
+#define AppVersion "3.4.0"
 
 [Setup]
 AppId={{6C1F4E2A-9B0D-4C2E-9B7A-5D3A2B1C0E11}

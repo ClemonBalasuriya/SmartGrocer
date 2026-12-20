@@ -1,5 +1,47 @@
 # Changelog
 
+## 3.4.0 (20 December 2026) - from the software review
+
+Stock (`stock_ext.py`): store room / warehouse locations and transfers (shop floor = the rest; refill
+list); customer orders that reserve stock (till warns before selling reserved stock; "Ring Up at Till"
+releases the reservation when the bill is saved); consignment stock (nothing owed at receiving, cost of
+each unit sold is owed, settlements); write-off reason "missing"; weighted-average-cost valuation next
+to batch (FIFO) cost.
+
+Money (`finance.py`, Expenses -> Money Checks): customer and supplier ageing (0-30/31-60/61-90/90+);
+supplier invoice total checked against goods received (new field on Receive Delivery); card / bank /
+LankaQR settlements against till takings, with days not yet settled; closing accounting periods (sales,
+voids and expenses dated in a closed period are refused; Owner-only, reopening needs a reason, both
+logged); cash count differences over a set amount (repeat shortages by the same person shown); SSCL
+estimate (2.5% on 50% of retail turnover, quarter threshold LKR 9 m - all settings, off by default,
+"confirm with your accountant").
+
+Insights (`intelligence/insights_ext.py`, `intelligence/assistant.py`): similar in-stock items
+offered at the till when an item shows no stock; price sensitivity from the shop's own price changes;
+product profitability ranking; "reorder next week - money needed" by supplier; customer lifetime value;
+retention cohorts. The owner's question box answers in Sinhala and English (keyword-based, offline -
+no online AI service).
+
+Customers and vouchers (`crm.py`): referrals (bonus points once the new customer buys); feedback with
+ratings and topics; WhatsApp receipts through a wa.me link sent by staff, only with the customer's
+consent (no WhatsApp Business API); bulk and company vouchers with batch reference; voucher balance
+changes need approval by a second person with loyalty rights; voucher money held by holder, kept apart
+from loyalty points.
+
+Reliability (`reliability.py`): weekly automatic restore check of the newest backup (in a temporary
+folder, never over the live database) plus "Check Latest Backup Now"; crash recovery (unclean shutdown
+detected at start-up, database health check, the bill being rung up is offered back); background
+job monitor (daily backup, restore check, research refresh, loyalty/offers/referrals) with failures in
+the owner's alerts.
+
+New screens are in `gui/screens_ext.py` (first step of splitting the GUI). 18 new reports. New
+permission `finance.close`. Schema version 6 (additions only).
+
+Not done, on purpose: cloud / multi-branch / mobile app / subscriptions (need approval and servers),
+live RAMIS (needs IRD's official specifications), card terminals and self-checkout (need hardware),
+storing money as integer cents and splitting all of gui/screens.py (large rewrites - planned
+separately).
+
 ## 3.3.0 (20 December 2026) - the shelf in real life
 
 - **Customers picking from the back of the shelf**: sales are still booked first-expiring-first, but the

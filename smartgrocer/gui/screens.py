@@ -1200,7 +1200,7 @@ class DashboardScreen(BaseScreen):
         ).pack(anchor="w", pady=(0, 8))
         ask_row = ctk.CTkFrame(ask_body, fg_color="transparent")
         ask_row.pack(fill="x")
-        self.ask_entry = ctk.CTkEntry(ask_row, placeholder_text="Type your question here...",
+        self.ask_entry = ctk.CTkEntry(ask_row, placeholder_text="Type your question here - English or සිංහල...",
                                        height=38, corner_radius=8, border_color=theme.BORDER)
         self.ask_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.ask_entry.bind("<Return>", lambda _event: self.ask_question())
@@ -1368,7 +1368,9 @@ class DashboardScreen(BaseScreen):
             # broken - it wasn't the RAG logic, it was this thread handoff.
             conn = db_module.get_conn(self.app.db_path)
             try:
-                return rag_insights.answer_question(conn, question)
+                # 3.4: Sinhala and English (falls back to the English question box)
+                from ..intelligence import assistant
+                return assistant.answer(conn, question)
             finally:
                 conn.close()
 
@@ -2771,6 +2773,23 @@ class POSScreen(BaseScreen):
                 name = f"{p['name_en']} (pack LKR {price:,.0f})"
             elif len(choices) == 1 and choices[0]["price"] < unit_price:
                 unit_price = choices[0]["price"]     # every pack in stock shows a lower printed price
+        try:   # 3.4: stock reserved for customer orders / nothing left -> offer a swap
+            from .. import stock_ext
+            from ..intelligence import insights_ext
+            in_cart = sum(c["qty"] for c in self.cart if c["product_id"] == product_id)
+            into_reserved = stock_ext.selling_into_reserved(self.conn, product_id, in_cart + qty)
+            if into_reserved > 0 and stock_ext.reserved(self.conn, product_id) > 0 and not self.__dict__.get("_loading_order", False):
+                if not messagebox.askyesno("Reserved stock", (
+                        f"{into_reserved:g} of these are reserved for a customer order. Sell them anyway?")):
+                    return
+            if pos.get_stock_on_hand(self.conn, product_id) <= 0:
+                subs = insights_ext.substitutes(self.conn, product_id)
+                if subs:
+                    self.cart_add_status_label.configure(text=(
+                        f"{p['name_en']} shows no stock. Similar items in stock: "
+                        + ", ".join(f"{x['name']} (LKR {x['price']:,.0f})" for x in subs)))
+        except Exception:  # noqa: BLE001 - advice only, never block a sale
+            pass
         discount, offer_name = offers_module.line_discount_amount(
             self.conn, product_id, p["category"], qty, unit_price, self._current_is_loyalty())
         self.cart.append({"product_id": product_id, "name": name, "qty": qty, "unit_price": unit_price,
@@ -2779,6 +2798,12 @@ class POSScreen(BaseScreen):
 
     def refresh_cart(self):
         self._apply_customer_prices()
+        try:   # 3.4: the bill in progress survives a crash or power cut (reliability.py)
+            from .. import reliability
+            reliability.save_cart(self.app.data_dir_for_recovery(), self.cart,
+                                  {"customer": self.customer_var.get(), "tier": self.tier_var.get()})
+        except Exception:  # noqa: BLE001
+            pass
         tree_clear(self.cart_tree)
         total = 0.0
         total_qty = sum(line["qty"] for line in self.cart)
@@ -3095,6 +3120,14 @@ class POSScreen(BaseScreen):
             receipt_path = None
         if printing_module.is_configured():
             print_receipt_for(self, self.conn, result.invoice_id)
+        order_id = self.__dict__.get("_order_to_close")
+        if order_id:   # 3.4: this bill was a customer order - release its reservation
+            try:
+                from .. import stock_ext
+                stock_ext.close_order(self.conn, order_id, invoice_id=result.invoice_id)
+            except ValueError:
+                pass
+            self._order_to_close = None
         self._show_sale_complete(result, manual_discount, payment_choice, receipt_path)
         self.clear_cart()
         tree_clear(self.results_tree)
@@ -3564,6 +3597,14 @@ class InventoryScreen(BaseScreen):
         # 3.3: customers pick from the back / old and new prices side by side
         styled_button(btn_row2, "Shelf Check", lambda: open_shelf_check_dialog(self),
                       kind="primary").pack(side="left", padx=8)
+        # 3.4 (gui/screens_ext.py)
+        btn_row3 = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row3.pack(fill="x", padx=12, pady=(6, 0))
+        from . import screens_ext
+        for label, fn in (("Store Room / Transfers", screens_ext.open_locations_dialog),
+                          ("Customer Orders", screens_ext.open_orders_dialog),
+                          ("Consignment", screens_ext.open_consignment_dialog)):
+            styled_button(btn_row3, label, lambda f=fn: f(self), kind="secondary").pack(side="left", padx=(0, 8))
 
         btn_row3 = ctk.CTkFrame(self, fg_color="transparent")
         btn_row3.pack(fill="x", padx=12, pady=(6, 0))
@@ -5472,6 +5513,10 @@ class CustomersScreen(BaseScreen):
         styled_button(row3, "Export Customer's Data", self.export_customer_data, kind="secondary").pack(side="left")
         styled_button(row3, "Erase Customer's Details", self.erase_customer, kind="danger").pack(side="left", padx=8)
         styled_button(row3, "Privacy Notice", self.show_privacy_notice, kind="secondary").pack(side="left")
+        from . import screens_ext   # 3.4
+        for label, fn in (("Referral / WhatsApp", screens_ext.open_customer_extras),
+                          ("Feedback", screens_ext.open_feedback_dialog)):
+            styled_button(row3, label, lambda f=fn: f(self), kind="secondary").pack(side="left", padx=(8, 0))
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
@@ -6917,6 +6962,9 @@ class NetworkScreen(BaseScreen):
                            ("Research Export (anonymised)", lambda: open_research_export(self)),
                            ("Forecast: out-of-stock days", lambda: open_forecast_masking_setting(self))):
             styled_button(research_row, label, cmd, kind="secondary").pack(side="left", padx=4)
+        from . import screens_ext   # 3.4
+        styled_button(research_row, "Background Jobs & Backup Check", lambda: screens_ext.open_jobs_dialog(self),
+                      kind="secondary").pack(side="left", padx=4)
 
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))
@@ -7921,13 +7969,18 @@ def open_delivery_dialog(screen) -> None:
     ctk.CTkEntry(top, textvariable=inv_var, width=140).grid(row=0, column=3, padx=6)
     ctk.CTkLabel(top, text="Payment:").grid(row=1, column=0, sticky="w", pady=6)
     pay_var = tk.StringVar(value="cash")
-    ctk.CTkOptionMenu(top, values=["cash", "credit", "cheque"], variable=pay_var, width=200).grid(row=1, column=1, padx=6)
+    ctk.CTkOptionMenu(top, values=["cash", "credit", "cheque", "consignment"], variable=pay_var,
+                      width=200).grid(row=1, column=1, padx=6)
     ctk.CTkLabel(top, text="Cheque no / date:").grid(row=1, column=2, sticky="w")
     cheque_row = ctk.CTkFrame(top, fg_color="transparent")
     cheque_row.grid(row=1, column=3, padx=6)
     cheque_no_var, cheque_date_var = tk.StringVar(), tk.StringVar()
     ctk.CTkEntry(cheque_row, textvariable=cheque_no_var, width=80).pack(side="left")
     ctk.CTkEntry(cheque_row, textvariable=cheque_date_var, width=95, placeholder_text="YYYY-MM-DD").pack(side="left", padx=4)
+    # 3.4: the total on the supplier's invoice, checked against what is received (finance.supplier_invoice_check)
+    ctk.CTkLabel(top, text="Their invoice total:").grid(row=2, column=0, sticky="w")
+    inv_total_var = tk.StringVar()
+    ctk.CTkEntry(top, textvariable=inv_total_var, width=200, placeholder_text="optional").grid(row=2, column=1, padx=6)
 
     add_row = ctk.CTkFrame(dialog, fg_color="transparent")
     add_row.pack(fill="x", padx=16, pady=(8, 0))
@@ -8012,6 +8065,7 @@ def open_delivery_dialog(screen) -> None:
                 conn, supplier_id=supplier["id"], lines=lines, payment_method=pay_var.get(),
                 supplier_invoice_no=inv_var.get(), staff_id=staff_id,
                 cheque_number=cheque_no_var.get(), cheque_date=cheque_date_var.get().strip() or None,
+                supplier_invoice_amount=float(inv_total_var.get()) if inv_total_var.get().strip() else None,
             )
         except ValueError as e:
             messagebox.showerror("Can't save delivery", str(e), parent=dialog)
@@ -8033,7 +8087,13 @@ def open_delivery_dialog(screen) -> None:
                     f"LKR {r['cash_price']:,.2f}.\n\nMake LKR {r['marked_price']:,.2f} the shelf price? Packs "
                     "already in the shop keep selling at their old price."), parent=dialog):
                 pos.raise_price_with_new_stock(conn, r["product_id"], r["marked_price"], r["batch_id"])
-        messagebox.showinfo("Delivery saved", f"{grn['grn_no']} saved - LKR {grn['total']:,.2f}."
+        inv_note = ""
+        if inv_total_var.get().strip():
+            diff = float(inv_total_var.get()) - float(grn["total"])
+            if abs(diff) > 1:
+                inv_note = (f"\n\nThe supplier's invoice is LKR {diff:+,.2f} "
+                            f"{'MORE' if diff > 0 else 'LESS'} than the goods received - check before paying.")
+        messagebox.showinfo("Delivery saved", f"{grn['grn_no']} saved - LKR {grn['total']:,.2f}." + inv_note
                             + ("\n\nPut older stock in front:\n- " + "\n- ".join(notes) if notes else ""),
                             parent=dialog)
         dialog.destroy()
@@ -8065,6 +8125,9 @@ class ExpensesScreen(BaseScreen):
         ctk.CTkEntry(form, textvariable=self.date_var, width=100).pack(side="left")
         styled_button(form, "Add Expense", self.add, kind="primary").pack(side="left", padx=6)
         styled_button(form, "Cancel Selected", self.void_selected, kind="danger").pack(side="left")
+        from . import screens_ext   # 3.4: settlements, closing periods, cash alerts, SSCL
+        styled_button(form, "Money Checks", lambda: screens_ext.open_money_checks(self),
+                      kind="secondary").pack(side="left", padx=6)
         self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
         self.summary.pack(anchor="w", padx=12)
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -8725,6 +8788,9 @@ class LoyaltyScreen(BaseScreen):
         styled_button(row2, "Personal Offers", self.personal_offers, kind="primary").pack(side="left", padx=6)
         styled_button(row2, "Offer Test (control group)", self.offer_test, kind="secondary").pack(side="left")
         styled_button(row2, "Offer Test Results", self.offer_test_results, kind="secondary").pack(side="left", padx=6)
+        from . import screens_ext   # 3.4
+        styled_button(row2, "Voucher Tools", lambda: screens_ext.open_voucher_tools(self),
+                      kind="secondary").pack(side="left")
         self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
         self.summary.pack(anchor="w", padx=12, pady=(8, 0))
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")

@@ -25,6 +25,16 @@ def alerts(conn) -> list[dict]:
         if gone["count"]:
             add("bad", f"{gone['count']} expired batch(es) still in stock (LKR {gone['value']:,.0f}) - remove from shelf",
                 "/stock")
+        try:   # 3.4: background jobs failing, cash shortages
+            from .. import finance, reliability
+            bad = reliability.failing_tasks(conn)
+            if bad:
+                add("bad", f"Background job failing: {', '.join(t['name'] for t in bad)}", "/")
+            cash = [r for r in finance.cash_discrepancies(conn, days=7) if (r["variance"] or 0) < 0]
+            if cash:
+                add("warn", f"{len(cash)} cash count shortage(s) this week", "/")
+        except Exception:  # noqa: BLE001
+            pass
         from .. import shelf   # 3.3
         sh = shelf.summary(conn)
         if sh["count"]:
