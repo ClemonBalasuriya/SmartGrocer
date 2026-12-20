@@ -17,6 +17,8 @@ import customtkinter as ctk
 from .. import association, forecasting, loyalty as loyalty_module, offers as offers_module, pos, promotions, reports
 from .. import cash_drawer as cash_drawer_module
 from .. import catalog_ext, customers_ext, purchase_orders, settings_store
+from .. import expiry as expiry_module
+from .. import waste as waste_module
 from .. import customers as customers_module
 from .. import receipts as receipts_module
 from .. import suppliers as suppliers_module
@@ -1249,6 +1251,14 @@ class DashboardScreen(BaseScreen):
             w.destroy()
 
         cards = rag_insights.dashboard_insights(self.conn)
+        try:   # 3.2: expired stock still on the shelf comes first
+            gone = waste_module.summary(self.conn)
+            if gone["count"]:
+                cards = [{"kind": "expiry", "text": (
+                    f"{gone['count']} expired batch(es) are still in stock (LKR {gone['value']:,.0f} at cost). "
+                    "Take them off the shelf today: Inventory > Expired Stock.")}] + list(cards)
+        except Exception:  # noqa: BLE001 - an alert must never break the dashboard
+            pass
 
         # Kind → action hint mapping for actionable insight types
         _action_hints = {
@@ -2611,6 +2621,15 @@ class POSScreen(BaseScreen):
             # every scan after this one during a continuous scanning run.
             self.cart_add_status_label.configure(text=f"Not found: no product matches barcode '{code}'.")
             return
+        gs1 = expiry_module.parse_gs1(code)   # 3.2: the item's own QR code says it has expired
+        if gs1 and gs1.get("expiry") and gs1["expiry"] < date.today().isoformat():
+            if not messagebox.askyesno(
+                    "Expired item",
+                    f"The QR code on this {product['name_en']} says it expired on {gs1['expiry']}.\n\n"
+                    "Do not sell expired food. Add it to the bill anyway?", icon="warning"):
+                self.cart_add_status_label.configure(text=f"Not added: {product['name_en']} expired {gs1['expiry']}.")
+                self.cart_add_barcode_var.set("")
+                return
         self.cart_add_status_label.configure(text="")
         self._add_product_to_cart(product["id"], qty)
         self.cart_add_barcode_var.set("")
@@ -3474,6 +3493,11 @@ class InventoryScreen(BaseScreen):
                       kind="danger").pack(side="left", padx=8)
         styled_button(btn_row2, "Extra Barcodes", self._open_barcodes_for_selected,
                       kind="secondary").pack(side="left", padx=8)
+        # 3.2: expired stock still in the shop -> remove from shelf
+        styled_button(btn_row2, "Expired Stock", lambda: open_expired_stock_dialog(self),
+                      kind="danger").pack(side="left", padx=8)
+        styled_button(btn_row2, "Shelf-life Defaults", lambda: open_shelf_life_defaults_dialog(self),
+                      kind="secondary").pack(side="left", padx=8)
 
         btn_row3 = ctk.CTkFrame(self, fg_color="transparent")
         btn_row3.pack(fill="x", padx=12, pady=(6, 0))
@@ -3756,6 +3780,8 @@ class InventoryScreen(BaseScreen):
         wholesale_var = field("Wholesale price:", product["wholesale_price"])
         pack_var = field("Pack size:", product["pack_size"])
         reorder_var = field("Reorder level:", product["reorder_level"])
+        shelf_var = field("Shelf life in days (blank = not set; used when a delivery has no expiry date):",
+                          product["shelf_life_days"] or "")
 
         flags_row = ctk.CTkFrame(scroll, fg_color="transparent")
         flags_row.pack(anchor="w", padx=12, pady=(12, 0))
@@ -3776,6 +3802,8 @@ class InventoryScreen(BaseScreen):
                     pack_size=int(float(pack_var.get())), reorder_level=int(float(reorder_var.get())),
                     is_perishable=perishable_var.get(), is_staple=staple_var.get(), child_target=child_var.get(),
                 )
+                shelf = shelf_var.get().strip()
+                expiry_module.set_shelf_life(self.conn, product_id, int(float(shelf)) if shelf else None)
             except ValueError as e:
                 messagebox.showerror("Cannot save", str(e))
                 return
@@ -4050,7 +4078,15 @@ class InventoryScreen(BaseScreen):
         ctx.existing_info.pack(anchor="w", padx=16, pady=(4, 8))
         ctx.qty_received_var, _ = field(ctx.existing_frame, "Quantity received:", "10")
         ctx.existing_cost_var, _ = field(ctx.existing_frame, "Cost price (per unit, blank = use last cost):")
-        ctx.existing_expiry_var, _ = field(ctx.existing_frame, "Expiry date (YYYY-MM-DD, blank if none):")
+        ctx.existing_expiry_var, _ = field(ctx.existing_frame, "Expiry date (YYYY-MM-DD) - or scan the QR code:")
+        # 3.2: when the pack shows no expiry, a manufacture date or a period
+        # can be given instead (expiry.py decides the date and records how).
+        ctx.existing_mfg_var, _ = field(ctx.existing_frame, "Manufacture date (YYYY-MM-DD, optional):")
+        ctk.CTkLabel(ctx.existing_frame, text="No date on the pack? Keeps for about:").pack(anchor="w", padx=16, pady=(10, 0))
+        ctx.existing_period_var = tk.StringVar(value="(no period)")
+        ctk.CTkOptionMenu(ctx.existing_frame, values=["(no period)", *expiry_module.PERIODS],
+                          variable=ctx.existing_period_var).pack(fill="x", padx=16)
+        ctx.existing_lot_var = tk.StringVar()
 
         # --- New-product path: the full catalog-entry form. ---
         ctx.new_frame = ctk.CTkFrame(ctx.body, fg_color="transparent")
@@ -4065,7 +4101,14 @@ class InventoryScreen(BaseScreen):
         ctx.pack_size_var, _ = field(ctx.new_frame, "Pack size (units per pack):", "1")
         ctx.reorder_var, _ = field(ctx.new_frame, "Reorder level (low-stock alert threshold):", "10")
         ctx.initial_qty_var, _ = field(ctx.new_frame, "Opening stock quantity (optional):", "0")
-        ctx.expiry_var, _ = field(ctx.new_frame, "Expiry date (YYYY-MM-DD, optional):")
+        ctx.expiry_var, _ = field(ctx.new_frame, "Expiry date (YYYY-MM-DD, optional - needed for perishables):")
+        ctx.mfg_var, _ = field(ctx.new_frame, "Manufacture date (YYYY-MM-DD, optional):")
+        ctx.shelf_life_var, _ = field(ctx.new_frame, "Shelf life in days (optional - e.g. 7 for milk, 365 for rice):")
+        ctk.CTkLabel(ctx.new_frame, text="No date on the pack? Keeps for about:").pack(anchor="w", padx=16, pady=(10, 0))
+        ctx.period_var = tk.StringVar(value="(no period)")
+        ctk.CTkOptionMenu(ctx.new_frame, values=["(no period)", *expiry_module.PERIODS],
+                          variable=ctx.period_var).pack(fill="x", padx=16)
+        ctx.lot_var = tk.StringVar()
         flags_row = ctk.CTkFrame(ctx.new_frame, fg_color="transparent")
         flags_row.pack(fill="x", padx=16, pady=(14, 0))
         ctx.perishable_var = tk.BooleanVar(value=False)
@@ -4309,6 +4352,14 @@ class InventoryScreen(BaseScreen):
         ctx.qty_received_var.set("10")
         ctx.existing_cost_var.set("")
         ctx.existing_expiry_var.set("")
+        ctx.existing_mfg_var.set("")
+        ctx.existing_period_var.set("(no period)")
+        ctx.existing_lot_var.set("")
+        ctx.mfg_var.set("")
+        ctx.shelf_life_var.set("")
+        ctx.period_var.set("(no period)")
+        ctx.lot_var.set("")
+        ctx.state.pop("gs1", None)
         ctx.name_en_var.set("")
         ctx.name_si_var.set("")
         ctx.category_var.set("")
@@ -4356,6 +4407,10 @@ class InventoryScreen(BaseScreen):
                 expiry_date=ctx.existing_expiry_var.get().strip() or None,
                 supplier_id=supplier_id, payment_method=method,
                 cheque_number=ctx.cheque_number_var.get(), cheque_date=ctx.cheque_date_var.get().strip() or None,
+                mfg_date=ctx.existing_mfg_var.get().strip() or None,
+                expiry_period_days=expiry_module.PERIODS.get(ctx.existing_period_var.get()),
+                lot_no=ctx.existing_lot_var.get().strip() or None,
+                expiry_source=self._addproduct_expiry_source(ctx, ctx.existing_expiry_var.get()),
             )
         except ValueError as e:
             # A plain in-dialog message rather than messagebox.showerror
@@ -4419,6 +4474,11 @@ class InventoryScreen(BaseScreen):
                 expiry_date=ctx.expiry_var.get().strip() or None,
                 supplier_id=supplier_id, payment_method=method,
                 cheque_number=ctx.cheque_number_var.get(), cheque_date=ctx.cheque_date_var.get().strip() or None,
+                shelf_life_days=int(ctx.shelf_life_var.get()) if ctx.shelf_life_var.get().strip() else None,
+                mfg_date=ctx.mfg_var.get().strip() or None,
+                expiry_period_days=expiry_module.PERIODS.get(ctx.period_var.get()),
+                lot_no=ctx.lot_var.get().strip() or None,
+                expiry_source=self._addproduct_expiry_source(ctx, ctx.expiry_var.get()),
             )
         except ValueError as e:
             # See the matching comment in _addproduct_save_existing() above -
@@ -4471,6 +4531,36 @@ class InventoryScreen(BaseScreen):
         except Exception:  # noqa: BLE001
             pass
 
+    def _addproduct_read_gs1(self, ctx, code: str) -> str:
+        """3.2: a scanned GS1 QR / DataMatrix code carries the item's GTIN and
+        often its expiry, manufacture date and lot. Fill those in and put the
+        plain product code back in the code box. Returns the code to look up."""
+        info = expiry_module.parse_gs1(code)
+        if info is None:
+            return code
+        plain = info["gtin"]
+        for cand in expiry_module.gtin_candidates(info["gtin"]):
+            if pos.get_product_by_code(self.conn, cand) is not None:
+                plain = cand
+                break
+        else:
+            plain = expiry_module.gtin_candidates(info["gtin"])[1] if len(expiry_module.gtin_candidates(info["gtin"])) > 1 else plain
+        ctx.state["gs1"] = info
+        for var_name, key in (("existing_expiry_var", "expiry"), ("expiry_var", "expiry"),
+                              ("existing_mfg_var", "production"), ("mfg_var", "production"),
+                              ("existing_lot_var", "lot"), ("lot_var", "lot")):
+            if info.get(key):
+                getattr(ctx, var_name).set(info[key])
+        ctx.code_var.set(plain)
+        return plain
+
+    @staticmethod
+    def _addproduct_expiry_source(ctx, typed_expiry: str) -> str | None:
+        info = ctx.state.get("gs1")
+        if info and info.get("expiry") and info["expiry"] == (typed_expiry or "").strip():
+            return "qr"
+        return None
+
     def _addproduct_check_code(self, ctx, keep_status: bool = False) -> None:
         """keep_status=True is used right after a successful save (via
         _addproduct_reset_form): the code field is now blank again, but we
@@ -4488,6 +4578,7 @@ class InventoryScreen(BaseScreen):
             # on whatever's in the box.
             ctx.code_suggestions.close()
             code = ctx.code_var.get().strip()
+            code = self._addproduct_read_gs1(ctx, code)
             if not code:
                 ctx.existing_frame.pack_forget()
                 ctx.new_frame.pack_forget()
@@ -5273,6 +5364,12 @@ class CustomersScreen(BaseScreen):
         styled_button(row2, "Special Prices", self.open_special_prices_dialog, kind="secondary").pack(side="left", padx=8)
         styled_button(row2, "Member Card", self.print_member_card, kind="secondary").pack(side="left")
         styled_button(row2, "Customer Summary", self.show_summary, kind="secondary").pack(side="left", padx=8)
+        # 3.2: personal data requests (Personal Data Protection Act No. 9 of 2022)
+        row3 = ctk.CTkFrame(self, fg_color="transparent")
+        row3.pack(fill="x", padx=12, pady=(6, 0))
+        styled_button(row3, "Export Customer's Data", self.export_customer_data, kind="secondary").pack(side="left")
+        styled_button(row3, "Erase Customer's Details", self.erase_customer, kind="danger").pack(side="left", padx=8)
+        styled_button(row3, "Privacy Notice", self.show_privacy_notice, kind="secondary").pack(side="left")
 
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
         tree_frame.pack(fill="both", expand=True, padx=12, pady=10)
@@ -5426,6 +5523,50 @@ class CustomersScreen(BaseScreen):
         styled_button(row, "Add / Change", add, kind="primary").pack(side="left")
         styled_button(row, "Remove Selected", remove, kind="danger").pack(side="left", padx=6)
         load()
+
+    def export_customer_data(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        if not permissions_module.can(self.conn, self.app.current_staff_id, "customer.erase"):
+            messagebox.showwarning("Owner required", "Only the Owner (or a role given this right) can export "
+                                   "a customer's personal data.", parent=self)
+            return
+        import json
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".json", title="Save customer data",
+                                            initialfile=f"customer_{cid}_data.json", filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        data = customers_ext.export_customer_data(self.conn, cid)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+        audit.record(self.conn, actor_staff_id=self.app.current_staff_id, action="customer.export",
+                     details=f"customer #{cid} data exported")
+        messagebox.showinfo("Saved", f"Saved to {path}.\nGive it to the customer only after checking who they are.",
+                            parent=self)
+
+    def erase_customer(self):
+        cid = self._need_customer()
+        if cid is None:
+            return
+        c = self.conn.execute("SELECT name FROM customers WHERE id=?", (cid,)).fetchone()
+        if not messagebox.askyesno(
+                "Erase customer's details",
+                f"Erase the personal details of {c['name']}?\n\nName, phone, address, email, birthday, member "
+                "number and special prices are removed for good. Past bills stay (for tax records) but no longer "
+                "show who bought. Loyalty points are lost.\n\nThis cannot be undone.", icon="warning", parent=self):
+            return
+        reason = simpledialog.askstring("Reason", "Reason (e.g. 'customer asked on 20 Dec'):", parent=self) or ""
+        try:
+            customers_ext.erase_customer(self.conn, cid, staff_id=self.app.current_staff_id, reason=reason)
+        except (ValueError, PermissionError) as e:
+            messagebox.showerror("Not erased", str(e), parent=self)
+            return
+        messagebox.showinfo("Done", "The customer's personal details were erased.", parent=self)
+        self.refresh()
+
+    def show_privacy_notice(self):
+        show_text_report(self, "Privacy notice (print for the counter)", customers_ext.privacy_notice(self.conn))
 
     def print_member_card(self):
         cid = self._need_customer()
@@ -6666,6 +6807,14 @@ class NetworkScreen(BaseScreen):
                            ("Backup Copy Folder", lambda: open_backup_copy_settings(self)),
                            ("Check for Updates", lambda: open_update_check(self))):
             styled_button(setup_row, label, cmd, kind="secondary").pack(side="left", padx=4)
+        # 3.2: research tools
+        research_row = ctk.CTkFrame(body, fg_color="transparent")
+        research_row.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(research_row, text="Research:", text_color=theme.TEXT_MUTED).pack(side="left", padx=(0, 6))
+        for label, cmd in (("Offline Field Test Report", lambda: open_field_test_report(self)),
+                           ("Research Export (anonymised)", lambda: open_research_export(self)),
+                           ("Forecast: out-of-stock days", lambda: open_forecast_masking_setting(self))):
+            styled_button(research_row, label, cmd, kind="secondary").pack(side="left", padx=4)
 
         warning_card = ctk.CTkFrame(body, fg_color=theme.CARD_BG_ALT, corner_radius=8)
         warning_card.pack(fill="x", padx=12, pady=(16, 0))
@@ -7350,6 +7499,177 @@ def open_barcodes_dialog(screen, product_id: int) -> None:
     refresh()
 
 
+def open_field_test_report(screen) -> None:
+    """3.2 (Objective 6b): measurements for the offline field test - see
+    docs/FIELD_TEST_PROTOCOL.md for how to run the test at the shop."""
+    from .. import field_test, offline_sync
+    mirror = offline_sync.mirror_db_path(screen.app.db_path)
+    if not mirror.exists():
+        picked = filedialog.askopenfilename(parent=screen, title="Choose the Cashier Till's offline_mirror.db",
+                                            filetypes=[("SQLite database", "*.db"), ("All files", "*.*")])
+        if not picked:
+            return
+        mirror = Path(picked)
+    start = simpledialog.askstring("Field test", "Test start date (YYYY-MM-DD, blank = everything):", parent=screen)
+    if start is None:
+        return
+    try:
+        rep = field_test.report(mirror, screen.conn, start=start.strip() or None)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        messagebox.showerror("Field test", str(e), parent=screen)
+        return
+    text = field_test.as_text(rep)
+    show_text_report(screen, "Offline field test", text)
+    path = filedialog.asksaveasfilename(parent=screen, title="Save the field test result (optional)",
+                                        defaultextension=".json", initialfile=f"field_test_{date.today()}.json",
+                                        filetypes=[("JSON", "*.json")])
+    if path:
+        import json
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=2, default=str)
+
+
+def open_research_export(screen) -> None:
+    from .. import research_export
+    if not permissions_module.can(screen.conn, screen.app.current_staff_id, "customer.erase"):
+        messagebox.showwarning("Owner required", "Only the Owner can make a research export.", parent=screen)
+        return
+    if not isinstance(screen.conn, sqlite3.Connection):
+        messagebox.showwarning("Main Till only", "Make the research export on the Main Till.", parent=screen)
+        return
+    folder = filedialog.askdirectory(parent=screen, title="Folder for the research export (not inside OneDrive)")
+    if not folder:
+        return
+
+    def done(path):
+        messagebox.showinfo("Research export", f"Saved in:\n{path}\n\nNames, phone numbers and other personal "
+                            "details were removed. Read README.txt there for what each file holds.", parent=screen)
+    run_in_background(screen, lambda: research_export.export(screen.conn, folder), done,
+                      lambda e: messagebox.showerror("Research export", str(e), parent=screen))
+
+
+def open_forecast_masking_setting(screen) -> None:
+    from ..intelligence import availability
+    on = availability.mask_enabled(screen.conn)
+    if messagebox.askyesno("Forecasts and out-of-stock days", (
+            "Days when an item was out of stock show zero sales, but people still wanted it. If those days are "
+            "used as they are, forecasts order too little.\n\nWhen this is ON, the reorder list replaces "
+            "out-of-stock days with the item's usual sales before forecasting. (The thesis results were made "
+            f"with it OFF.)\n\nNow: {'ON' if on else 'OFF'}.\n\nTurn it ON?"), parent=screen):
+        settings_store.set(screen.conn, "forecast_mask_unavailable", "1")
+    else:
+        settings_store.set(screen.conn, "forecast_mask_unavailable", "0")
+
+
+def open_expired_stock_dialog(screen) -> None:
+    """3.2: batches past their expiry that still have stock. Staff take them
+    off the shelf and confirm (written off as 'expired', found by the expiry
+    check), or correct the date if the pack shows a later one."""
+    conn = screen.conn
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Expired Stock - remove from shelf")
+    fit_dialog(dialog, 860, 560)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    info = ctk.CTkLabel(dialog, text="", wraplength=820, justify="left")
+    info.pack(anchor="w", padx=16, pady=(12, 4))
+    tree = make_treeview(dialog, ["Item", "Batch", "Expiry", "Days over", "Qty", "Value", "Date from", "What to do"],
+                         {"Item": 190, "Batch": 90, "Expiry": 85, "Days over": 70, "Qty": 55, "Value": 80,
+                          "Date from": 130, "What to do": 200}, rows=12)
+    tree.configure(selectmode="extended")
+    tree.master_frame.pack(fill="both", expand=True, padx=16, pady=6)
+
+    def load():
+        tree_clear(tree)
+        items = waste_module.expired_stock(conn)
+        for it in items:
+            tree_insert(tree, (it["name_en"], it["batch_no"] or "", it["expiry_date"], it["days_over"],
+                               f"{it['qty_remaining']:g}", f"{it['value']:,.2f}",
+                               expiry_module.SOURCE_LABELS.get(it["expiry_source"], it["expiry_source"]),
+                               it["action"]), tag="overdue" if it["exact"] else "critical_3day", iid=str(it["batch_id"]))
+        total = sum(i["value"] for i in items)
+        info.configure(text=(f"{len(items)} expired batch(es) still in stock, LKR {total:,.2f} at cost. "
+                             "Take them off the shelf, select them and press 'Removed - write off'. "
+                             "If the pack shows a later date (common when the date was only estimated), "
+                             "use 'Correct date'.") if items else "No expired stock. Well done.")
+
+    def remove():
+        sel = [int(i) for i in tree.selection()]
+        if not sel:
+            messagebox.showinfo("Select", "Select the batches you have taken off the shelf.", parent=dialog)
+            return
+        if not permissions_module.can(conn, screen.app.current_staff_id, "stock.write_off"):
+            messagebox.showwarning("Not allowed", "Ask a manager or the Owner to confirm write-offs.", parent=dialog)
+            return
+        if not messagebox.askyesno("Write off", f"Write off {len(sel)} batch(es) as expired?", parent=dialog):
+            return
+        lost = waste_module.remove_expired(conn, sel, staff_id=screen.app.current_staff_id)
+        messagebox.showinfo("Done", f"Written off: LKR {lost:,.2f} at cost.", parent=dialog)
+        load()
+        screen.refresh()
+
+    def correct():
+        sel = tree.selection()
+        if len(sel) != 1:
+            messagebox.showinfo("Select", "Select one batch.", parent=dialog)
+            return
+        new = simpledialog.askstring("Correct expiry", "Expiry date printed on the pack (YYYY-MM-DD):", parent=dialog)
+        if not new:
+            return
+        try:
+            waste_module.correct_expiry(conn, int(sel[0]), new, staff_id=screen.app.current_staff_id)
+        except ValueError as e:
+            messagebox.showerror("Check the date", str(e), parent=dialog)
+            return
+        load()
+
+    row = ctk.CTkFrame(dialog, fg_color="transparent")
+    row.pack(pady=10)
+    styled_button(row, "Removed - write off", remove, kind="danger").pack(side="left", padx=6)
+    styled_button(row, "Correct date", correct, kind="secondary").pack(side="left", padx=6)
+    styled_button(row, "Close", dialog.destroy, kind="secondary").pack(side="left", padx=6)
+    load()
+
+
+def open_shelf_life_defaults_dialog(screen) -> None:
+    """3.2: the starting guesses used when a delivery has no expiry date and
+    the product has no shelf life of its own. One 'word = days' per line."""
+    conn = screen.conn
+    if not permissions_module.can(conn, screen.app.current_staff_id, "product.edit"):
+        messagebox.showwarning("Not allowed", "Ask a manager or the Owner to change these.")
+        return
+    dialog = ctk.CTkToplevel(screen)
+    dialog.title("Shelf-life Defaults")
+    fit_dialog(dialog, 520, 600)
+    dialog.configure(fg_color=theme.BG_LIGHT)
+    dialog.grab_set()
+    ctk.CTkLabel(dialog, wraplength=480, justify="left", text=(
+        "Used only when a delivery is entered with no expiry date, no manufacture date, no period, and the "
+        "product has no shelf life of its own. The first word found in the item's category or name decides. "
+        f"Anything else: {expiry_module.GLOBAL_DEFAULT_DAYS} days. These dates are marked 'Default guess' - "
+        "they never trigger discounts, and research can leave them out. Perishable items always need a real "
+        "date or period.\nOne per line:  word = days")).pack(anchor="w", padx=16, pady=(12, 6))
+    box = ctk.CTkTextbox(dialog, height=380)
+    box.pack(fill="both", expand=True, padx=16)
+    rows = expiry_module._defaults(conn)
+    box.insert("1.0", "\n".join(f"{w} = {d}" for w, d in rows))
+
+    def save():
+        pairs = []
+        for line in box.get("1.0", "end").splitlines():
+            if "=" in line:
+                w, _, d = line.partition("=")
+                try:
+                    pairs.append((w.strip(), int(d.strip())))
+                except ValueError:
+                    messagebox.showerror("Check", f"Not a number of days: {line}", parent=dialog)
+                    return
+        expiry_module.save_defaults(conn, pairs)
+        dialog.destroy()
+
+    styled_button(dialog, "Save", save, kind="primary").pack(pady=12)
+
+
 def open_delivery_dialog(screen) -> None:
     """Receive a whole supplier delivery (several items, one supplier
     invoice) as one GRN document - purchases.receive_purchase."""
@@ -7388,6 +7708,10 @@ def open_delivery_dialog(screen) -> None:
     for label, var, width in (("Barcode", code_var, 140), ("Qty", qty_var, 60), ("Cost each", cost_var, 80),
                               ("Expiry YYYY-MM-DD", exp_var, 120)):
         ctk.CTkEntry(add_row, textvariable=var, width=width, placeholder_text=label).pack(side="left", padx=(0, 6))
+    # 3.2: no date on the pack -> pick how long it keeps; QR codes fill the date
+    period_var = tk.StringVar(value="(no period)")
+    ctk.CTkOptionMenu(add_row, values=["(no period)", *expiry_module.PERIODS], variable=period_var,
+                      width=110).pack(side="left", padx=(0, 6))
     lines: list[dict] = []
     tree = make_treeview(dialog, ["Item", "Qty", "Cost", "Line Total", "Expiry"],
                          {"Item": 260, "Qty": 70, "Cost": 90, "Line Total": 100, "Expiry": 100}, rows=10)
@@ -7399,13 +7723,23 @@ def open_delivery_dialog(screen) -> None:
         tree_clear(tree)
         for i, ln in enumerate(lines):
             tree_insert(tree, (ln["name"], f"{ln['qty']:g}", f"{ln['cost_price']:,.2f}",
-                               f"{ln['qty'] * ln['cost_price']:,.2f}", ln["expiry_date"] or "-"), iid=str(i))
+                               f"{ln['qty'] * ln['cost_price']:,.2f}",
+                               ln["expiry_date"] or ln.get("period_label") or "default"), iid=str(i))
         total_label.configure(text=f"Total: LKR {sum(l['qty'] * l['cost_price'] for l in lines):,.2f}")
 
     def add_line():
-        product = pos.get_product_by_code(conn, code_var.get().strip())
+        product, gs1 = pos.scan_code(conn, code_var.get().strip())
         if product is None:
             messagebox.showerror("Not found", "No active product with that barcode.", parent=dialog)
+            return
+        if gs1 and gs1.get("expiry") and not exp_var.get().strip():
+            exp_var.set(gs1["expiry"])
+        period = expiry_module.PERIODS.get(period_var.get())
+        try:   # check now (e.g. a perishable with no date) rather than when saving the whole delivery
+            expiry_module.resolve(conn, product, expiry_date=exp_var.get().strip() or None,
+                                  mfg_date=(gs1 or {}).get("production"), period_days=period)
+        except ValueError as e:
+            messagebox.showerror("Expiry needed", str(e), parent=dialog)
             return
         try:
             qty = float(qty_var.get())
@@ -7413,10 +7747,15 @@ def open_delivery_dialog(screen) -> None:
         except ValueError:
             messagebox.showerror("Check the numbers", "Quantity and cost must be numbers.", parent=dialog)
             return
+        exp = exp_var.get().strip() or None
         lines.append({"product_id": product["id"], "name": product["name_en"], "qty": qty, "cost_price": cost,
-                      "expiry_date": exp_var.get().strip() or None})
+                      "expiry_date": exp, "mfg_date": (gs1 or {}).get("production"),
+                      "lot_no": (gs1 or {}).get("lot"), "expiry_period_days": period,
+                      "period_label": period_var.get() if period else None,
+                      "expiry_source": "qr" if gs1 and gs1.get("expiry") and gs1["expiry"] == exp else None})
         for v in (code_var, qty_var, cost_var, exp_var):
             v.set("")
+        period_var.set("(no period)")
         redraw()
 
     def remove_line():
@@ -8132,6 +8471,8 @@ class LoyaltyScreen(BaseScreen):
         row2.pack(fill="x", padx=12, pady=(6, 0))
         styled_button(row2, "Customer Segments", self.show_segments, kind="secondary").pack(side="left")
         styled_button(row2, "Personal Offers", self.personal_offers, kind="primary").pack(side="left", padx=6)
+        styled_button(row2, "Offer Test (control group)", self.offer_test, kind="secondary").pack(side="left")
+        styled_button(row2, "Offer Test Results", self.offer_test_results, kind="secondary").pack(side="left", padx=6)
         self.summary = ctk.CTkLabel(self, text="", text_color=theme.TEXT_DARK, font=ctk.CTkFont(size=12, weight="bold"))
         self.summary.pack(anchor="w", padx=12, pady=(8, 0))
         tree_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -8280,6 +8621,54 @@ class LoyaltyScreen(BaseScreen):
             settings_store.set(self.conn, "personal_offers_auto", "1")
         else:
             settings_store.set(self.conn, "personal_offers_auto", "0")
+
+    def offer_test(self):
+        """3.2: personal offers with a fair comparison - half the eligible
+        customers (chosen at random within each segment) get the offer, the
+        other half don't; both are recorded."""
+        if not self._allowed():
+            return
+        from ..intelligence import experiments
+        share = simpledialog.askinteger("Offer test", "What % of eligible customers should be the CONTROL group "
+                                        "(no offer)? 50 is best for a fair test.", initialvalue=50, minvalue=10,
+                                        maxvalue=90, parent=self)
+        if share is None:
+            return
+        days = simpledialog.askinteger("Offer test", "How many days should the test run?", initialvalue=14,
+                                       minvalue=3, maxvalue=60, parent=self)
+        if days is None:
+            return
+        name = simpledialog.askstring("Offer test", "Name for this test:", initialvalue=f"Offer test {date.today()}",
+                                      parent=self) or ""
+        try:
+            res = experiments.create(self.conn, name, control_share=share / 100, days=days,
+                                     created_by=self.app.current_staff_id)
+        except ValueError as e:
+            messagebox.showerror("Offer test", str(e), parent=self)
+            return
+        messagebox.showinfo("Offer test started", (
+            f"{res['offer']} customer(s) got an offer, {res['control']} are the control group (no offer).\n"
+            f"Random seed {res['seed']} saved. Results: 'Offer Test Results' after {days} days."
+            + (f"\n\n{res['warning']}" if res["warning"] else "")), parent=self)
+
+    def offer_test_results(self):
+        from ..intelligence import experiments
+        exps = experiments.list_experiments(self.conn)
+        if not exps:
+            messagebox.showinfo("Offer tests", "No offer tests yet.", parent=self)
+            return
+        lines = []
+        for e in exps[:10]:
+            a = experiments.analyse(self.conn, e["id"], permutations=2000)
+            u, sp = a["metrics"]["units"], a["metrics"]["spend"]
+            verdict = ("likely a real effect" if u["p_value"] < 0.05 else "could be chance - need more customers")
+            lines.append(
+                f"{e['name']}  ({e['starts_at']} to {e['ends_at']}{'' if a['finished'] else ', still running'})\n"
+                f"  Offer group {u['offer_n']}: {u['offer_mean']:g} units each, LKR {sp['offer_mean']:,.0f}\n"
+                f"  Control {u['control_n']}: {u['control_mean']:g} units each, LKR {sp['control_mean']:,.0f}\n"
+                f"  Extra per customer: {u['uplift_per_customer']:+g} units (p = {u['p_value']}) - {verdict}\n"
+                f"  Offers used: {a['offers_used']}\n")
+        show_text_report(self, "Offer test results", "\n".join(lines))
 
     def print_voucher(self):
         sel = self.tree.selection()
@@ -8561,13 +8950,17 @@ class PurchaseOrdersScreen(BaseScreen):
         for it in items:
             raw = simpledialog.askstring(
                 "Received", f"{it['name_en']}: still to come {it['outstanding']:g}.\n"
-                "Quantity that arrived, optional expiry (YYYY-MM-DD) - e.g. '12, 2027-03-01':",
+                "Quantity that arrived, then expiry (YYYY-MM-DD) or how long it keeps\n"
+                "e.g. '12, 2027-03-01' or '12, 6 months' (periods: " + ", ".join(expiry_module.PERIODS) + "):",
                 initialvalue=f"{it['outstanding']:g}", parent=self)
             if raw is None:
                 return
             qty, _, exp = raw.partition(",")
             if qty.strip() and float(qty) > 0:
-                lines.append({"product_id": it["product_id"], "qty": float(qty), "expiry_date": exp.strip() or None})
+                exp = exp.strip()
+                period = {k.lower(): v for k, v in expiry_module.PERIODS.items()}.get(exp.lower())
+                lines.append({"product_id": it["product_id"], "qty": float(qty),
+                              "expiry_date": None if period else (exp or None), "expiry_period_days": period})
         pay = "credit" if messagebox.askyesno("Payment", "Not paid yet (on credit)?\nNo = paid in cash now", parent=self) else "cash"
         self._run(lambda: purchase_orders.receive_against_po(self.conn, po, lines, staff_id=staff_id,
                                                              payment_method=pay, supplier_invoice_no=inv))

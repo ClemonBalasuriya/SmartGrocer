@@ -195,6 +195,71 @@ def supplier_prices_report(conn, start, end) -> Report:
                                          ], supplier_prices.comparison(conn)
 
 
+def expired_stock_report(conn, start, end) -> Report:
+    from . import expiry, waste
+    rows = waste.expired_stock(conn, as_of=(end[:10] if end else None))
+    for r in rows:
+        r["source"] = expiry.SOURCE_LABELS.get(r["expiry_source"], r["expiry_source"])
+    return "Expired stock - remove from shelf", [
+        ("name_en", "Item", ""), ("batch_no", "Batch", ""), ("expiry_date", "Expiry", ""),
+        ("days_over", "Days over", "int"), ("qty_remaining", "Qty", "num"), ("value", "Value (cost)", "money"),
+        ("source", "Date from", ""), ("action", "What to do", "")], rows
+
+
+def waste_report(conn, start, end) -> Report:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT w.waste_date, p.name_en, w.reason, COALESCE(w.found_by,'staff') found_by, w.qty_wasted, w.value_lost
+           FROM waste_events w JOIN products p ON p.id=w.product_id
+           WHERE w.waste_date >= ? AND w.waste_date < ? ORDER BY w.waste_date""", (start[:10], end[:10]))]
+    for r in rows:
+        r["found_by"] = "Expiry check" if r["found_by"] == "expiry_check" else "Staff"
+    return "Waste and write-offs", [("waste_date", "Date", ""), ("name_en", "Item", ""), ("reason", "Reason", ""),
+                                    ("found_by", "Found by", ""), ("qty_wasted", "Qty", "num"),
+                                    ("value_lost", "Value (cost)", "money")], rows
+
+
+def batch_outcomes_report(conn, start, end) -> Report:
+    from . import expiry, waste
+    rows = [r for r in waste.batch_outcomes(conn, as_of=(end[:10] if end else None))
+            if start[:10] <= r["expiry_date"] < end[:10]]
+    for r in rows:
+        r["source"] = expiry.SOURCE_LABELS.get(r["expiry_source"], r["expiry_source"])
+    return "Batch outcomes (research)", [
+        ("name_en", "Item", ""), ("received_date", "Received", ""), ("expiry_date", "Expiry", ""),
+        ("source", "Expiry from", ""), ("qty_received", "Received qty", "num"), ("wasted_qty", "Wasted qty", "num"),
+        ("wasted_share", "Wasted share", "num"), ("label", "Outcome", "")], rows
+
+
+def stockout_report(conn, start, end) -> Report:
+    from .intelligence import availability
+    s, e = date.fromisoformat(start[:10]), date.fromisoformat(end[:10])
+    rows = availability.stockout_report(conn, days=max(1, (e - s).days), as_of=(e - timedelta(days=1)).isoformat())
+    return "Out-of-stock days and lost sales", [
+        ("code", "Code", ""), ("name", "Item", ""), ("out_all_day", "Days out", "int"), ("ran_out", "Ran out", "int"),
+        ("avg_daily_when_available", "Avg/day in stock", "num"), ("est_lost_units", "Est. lost units", "num"),
+        ("est_lost_sales", "Est. lost sales", "money")], rows
+
+
+def offer_tests_report(conn, start, end) -> Report:
+    from .intelligence import experiments
+    return "Offer tests (offer vs control group)", [
+        ("experiment", "Test", ""), ("from", "From", ""), ("to", "To", ""), ("offer_customers", "Offer group", "int"),
+        ("control_customers", "Control group", "int"), ("units_offer_avg", "Units/customer (offer)", "num"),
+        ("units_control_avg", "Units/customer (control)", "num"),
+        ("extra_units_per_customer", "Extra units/customer", "num"), ("p_value", "p-value", "num")], \
+        experiments.results_table(conn)
+
+
+def promotion_uplift_report(conn, start, end) -> Report:
+    from .intelligence import experiments
+    return "Promotion uplift (before vs during)", [
+        ("rule", "Promotion", ""), ("kind", "Kind", ""), ("from", "From", ""), ("to", "To", ""),
+        ("times_used", "Used", "int"), ("daily_units_before", "Units/day before", "num"),
+        ("daily_units_during", "Units/day during", "num"), ("uplift_vs_before_pct", "Uplift %", "num"),
+        ("uplift_vs_last_year_pct", "vs last year %", "num"), ("festival_days_in_window", "Festival days", "int")], \
+        experiments.promotion_uplift_table(conn)
+
+
 def shift_report(conn, start, end) -> Report:
     rows = [dict(r) for r in conn.execute(
         """SELECT substr(sh.started_at,1,16) AS started, substr(COALESCE(sh.ended_at,''),1,16) AS ended,
@@ -304,6 +369,12 @@ CATALOG = {
     "personal_offers": ("Personal offers", personal_offers_report, "reports.view"),
     "unusual_sales": ("Unusual sales today", unusual_sales_report, "reports.view"),
     "forecast": ("Demand forecast", forecast_report, "reports.view"),
+    "expired_stock": ("Expired stock - remove from shelf", expired_stock_report, "reports.view"),
+    "waste": ("Waste and write-offs", waste_report, "reports.view"),
+    "batch_outcomes": ("Batch outcomes (research)", batch_outcomes_report, "reports.view"),
+    "stockouts": ("Out-of-stock days and lost sales", stockout_report, "reports.view"),
+    "offer_tests": ("Offer tests (control groups)", offer_tests_report, "reports.view"),
+    "promotion_uplift": ("Promotion uplift", promotion_uplift_report, "reports.view"),
     "audit": ("Activity log", audit_report, "audit.view"),
 }
 

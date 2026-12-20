@@ -520,11 +520,16 @@ def rolling_origin_cv(series: pd.Series, conn: sqlite3.Connection | None = None,
 
 
 def select_best_model(conn: sqlite3.Connection, product_id: int, horizon: int = 7,
-                       n_folds: int = 3) -> dict:
-    """Returns {model_scores, best_model, forecast (np.ndarray), series, anomalies}."""
+                       n_folds: int = 3, mask_unavailable: bool = False) -> dict:
+    """Returns {model_scores, best_model, forecast (np.ndarray), series, anomalies}.
+
+    mask_unavailable (3.2, default False so the thesis results are
+    reproduced exactly): days when the product was out of stock
+    (intelligence/availability.py) get the median of the surrounding
+    in-stock days instead of their censored sales, before fitting."""
     series = daily_sales_series(conn, product_id)
     result = {"model_scores": {}, "best_model": None, "forecast": None,
-              "series": series, "anomalies": []}
+              "series": series, "anomalies": [], "unavailable_days": []}
     if len(series) < 30:
         return result  # not enough history yet
 
@@ -532,6 +537,17 @@ def select_best_model(conn: sqlite3.Connection, product_id: int, horizon: int = 
     clean_series = series.copy()
     for d in result["anomalies"]:
         clean_series.loc[d] = clean_series.rolling(7, min_periods=1).median().loc[d]
+    if mask_unavailable:
+        from .intelligence import availability
+        out_days = availability.unavailable_days(conn, product_id, str(series.index.min().date()),
+                                                 str(series.index.max().date()))
+        idx = [d for d in clean_series.index if d.strftime("%Y-%m-%d") in out_days]
+        if idx:
+            good = clean_series.copy()
+            good.loc[idx] = np.nan
+            typical = good.rolling(15, min_periods=1, center=True).median().fillna(good.median())
+            clean_series.loc[idx] = typical.loc[idx].fillna(0.0)
+            result["unavailable_days"] = idx
 
     scores = rolling_origin_cv(clean_series, conn, horizon=horizon, n_folds=n_folds)
     result["model_scores"] = scores
@@ -574,13 +590,17 @@ def detect_anomalies(series: pd.Series, window: int = 14, z_thresh: float = 2.0)
 # Purchase-list generation (Expected Outcomes: "demand-based purchase list")
 # --------------------------------------------------------------------------- #
 
-def generate_purchase_list(conn: sqlite3.Connection, horizon_days: int = 7) -> list[dict]:
+def generate_purchase_list(conn: sqlite3.Connection, horizon_days: int = 7,
+                           mask_unavailable: bool | None = None) -> list[dict]:
     from .pos import get_stock_on_hand  # local import avoids a circular import at module load
+    if mask_unavailable is None:   # the shop's setting (off by default)
+        from .intelligence import availability
+        mask_unavailable = availability.mask_enabled(conn)
 
     out = []
     products = conn.execute("SELECT * FROM products WHERE active=1").fetchall()
     for p in products:
-        result = select_best_model(conn, p["id"], horizon=horizon_days)
+        result = select_best_model(conn, p["id"], horizon=horizon_days, mask_unavailable=mask_unavailable)
         forecast = result["forecast"]
         forecast_demand = float(np.sum(forecast)) if forecast is not None else None
         on_hand = get_stock_on_hand(conn, p["id"])

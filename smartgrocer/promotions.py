@@ -112,6 +112,7 @@ def _shelf_life_map(conn: sqlite3.Connection, product_ids: list[int]) -> dict[in
         rows = conn.execute(
             f"""SELECT product_id pid, AVG(julianday(expiry_date) - julianday(received_date)) d
                 FROM stock_batches WHERE product_id IN ({placeholders}) AND expiry_date IS NOT NULL
+                  AND COALESCE(expiry_source,'') <> 'default'
                 GROUP BY product_id""",
             chunk,
         ).fetchall()
@@ -121,6 +122,10 @@ def _shelf_life_map(conn: sqlite3.Connection, product_ids: list[int]) -> dict[in
 
 def compute_promotions(conn: sqlite3.Connection, as_of: date | None = None,
                         recent_window: int = 7, historical_window: int = 90) -> list[dict]:
+    # 3.2 input note: batches whose expiry is only the automatic DEFAULT guess
+    # (expiry.py, expiry_source='default') are left out - a guessed date would
+    # trigger false discounts. The formula below is unchanged, and the thesis
+    # data (expiry_source empty) gives exactly the same results as before.
     as_of = as_of or date.today()
     margin_scores = _margin_scores(conn)
 
@@ -128,7 +133,8 @@ def compute_promotions(conn: sqlite3.Connection, as_of: date | None = None,
         """SELECT b.id batch_id, b.product_id, b.qty_remaining, b.expiry_date, b.cost_price,
                   p.code, p.name_en, p.name_si, p.cash_price
            FROM stock_batches b JOIN products p ON p.id = b.product_id
-           WHERE b.qty_remaining > 0 AND b.expiry_date IS NOT NULL AND p.active=1"""
+           WHERE b.qty_remaining > 0 AND b.expiry_date IS NOT NULL AND p.active=1
+             AND COALESCE(b.expiry_source,'') <> 'default'"""
     ).fetchall()
 
     # Look up shelf life and both velocity windows for every batch's product

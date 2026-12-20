@@ -224,8 +224,11 @@ def lookup_scan(conn, code: str):
     """What the till does with one scan: (product row, qty) or (None, 0).
     Tries the product code / extra barcodes, then pack-unit barcodes (a
     case of 12 adds 12), then scale labels."""
-    from . import pos
+    from . import expiry, pos
     code = (code or "").strip()
+    if expiry.parse_gs1(code) is not None:   # 3.2: GS1 QR / DataMatrix / Digital Link
+        p, _info = pos.scan_code(conn, code)
+        return (p, 1.0) if p is not None else (None, 0.0)
     p = pos.get_product_by_code(conn, code)
     if p is not None:
         return p, 1.0

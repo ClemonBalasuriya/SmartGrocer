@@ -601,10 +601,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     schema_v3.apply(conn)
 
 
-SCHEMA_VERSION = 3  # 1 = before Dec 2026; 2 = core-hardening; 3 = SmartGrocer 3.0 feature build
+SCHEMA_VERSION = 4  # 1 = before Dec 2026; 2 = core-hardening; 3 = 3.0 features; 4 = 3.2 expiry/experiments
 _SCHEMA_NOTES = {
     2: "core-hardening: uuid, login lockout, hashed PINs",
     3: "3.0: loyalty/vouchers as tenders, cash movements, shifts, roles, promotions, purchase orders",
+    4: "3.2: expiry sources and shelf life, offer experiments, customer erasure log",
 }
 
 

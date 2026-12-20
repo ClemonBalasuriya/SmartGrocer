@@ -90,8 +90,9 @@ def receive_purchase(conn, *, supplier_id: int, lines: list[dict], payment_metho
             datetime.strptime(ln["expiry_date"], "%Y-%m-%d")
         if ln.get("mfg_date"):
             datetime.strptime(ln["mfg_date"], "%Y-%m-%d")
-        clean.append((ln["product_id"], qty, cost, ln.get("expiry_date") or None, ln.get("mfg_date") or None))
-    total = m.total(m.mul(q, c) for _, q, c, _, _ in clean)
+        clean.append((ln["product_id"], qty, cost, ln.get("expiry_date") or None, ln.get("mfg_date") or None,
+                      ln.get("expiry_period_days"), ln.get("lot_no"), ln.get("expiry_source")))
+    total = m.total(m.mul(c[1], c[2]) for c in clean)
     try:
         return _write_purchase(conn, supplier_id, clean, total, payment_method, inv_no, staff_id, cheque_number,
                                cheque_date, note, po_id, commit)
@@ -113,17 +114,19 @@ def _write_purchase(conn, supplier_id, clean, total, payment_method, supplier_in
     )
     purchase_id = cur.lastrowid
     first_batch = None
-    for product_id, qty, cost, expiry, mfg in clean:
+    for product_id, qty, cost, expiry, mfg, period, lot, src in clean:
         # Each line becomes a batch. Credit is raised per line (it adds up to
         # the total); a cheque is recorded once for the whole delivery below.
+        # receive_stock decides the expiry (typed / QR / mfg+shelf life /
+        # period / default) - see expiry.py.
         batch_id = pos_module.receive_stock(
             conn, product_id=product_id, qty=qty, cost_price=cost, expiry_date=expiry,
             supplier_id=supplier_id, batch_no=grn_no,
             payment_method="credit" if payment_method == "credit" else "cash", commit=False,
+            mfg_date=mfg, expiry_period_days=period, lot_no=lot, expiry_source=src,
         )
         first_batch = first_batch or batch_id
-        if mfg:
-            conn.execute("UPDATE stock_batches SET mfg_date=? WHERE id=?", (mfg, batch_id))
+        expiry = conn.execute("SELECT expiry_date FROM stock_batches WHERE id=?", (batch_id,)).fetchone()[0]
         conn.execute(
             """INSERT INTO purchase_items (purchase_id, product_id, batch_id, qty, cost_price, line_total, expiry_date)
                VALUES (?,?,?,?,?,?,?)""",

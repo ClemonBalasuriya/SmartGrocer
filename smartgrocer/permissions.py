@@ -38,6 +38,7 @@ PERMISSIONS: dict[str, str] = {
     "customer.add": "Add customers",
     "customer.credit_limit": "Change customer credit limits",
     "customer.loyalty": "Loyalty settings, points adjustments and vouchers",
+    "customer.erase": "Export or erase a customer's personal data (PDPA)",
     "drawer.open_day": "Open the cash drawer for the day",
     "drawer.close_day": "Close the day (Z report)",
     "drawer.cash_move": "Cash in / cash out of the drawer",

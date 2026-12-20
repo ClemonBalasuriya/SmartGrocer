@@ -194,7 +194,7 @@ def expiring(conn, within_days: int = 14, as_of: date | None = None) -> list[dic
                   ROUND(b.qty_remaining*b.cost_price,2) value_at_cost,
                   CAST(julianday(b.expiry_date) - julianday(?) AS INTEGER) days_left
            FROM stock_batches b JOIN products p ON p.id=b.product_id
-           WHERE b.qty_remaining>0 AND b.expiry_date IS NOT NULL AND b.expiry_date <= ?
+           WHERE b.qty_remaining>0 AND b.expiry_date IS NOT NULL AND b.expiry_date <= ? AND COALESCE(b.expiry_source,'') <> 'default'
            ORDER BY b.expiry_date""",
         (as_of.isoformat(), (as_of + timedelta(days=within_days)).isoformat()),
     )

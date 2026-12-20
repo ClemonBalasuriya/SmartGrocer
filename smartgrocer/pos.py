@@ -21,6 +21,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from . import expiry as expiry_module
 from . import customers as customers_module
 from . import ledger
 from . import loyalty as loyalty_module
@@ -173,6 +174,27 @@ def get_product_by_code(conn: sqlite3.Connection, code: str) -> sqlite3.Row | No
     return None
 
 
+def scan_code(conn: sqlite3.Connection, text: str) -> tuple[sqlite3.Row | None, dict | None]:
+    """What the till/receiving screen should do with a scanned string (3.2).
+
+    A plain barcode is looked up as before. A GS1 2-D code (QR/DataMatrix
+    or a GS1 Digital Link URL) is read for its GTIN, expiry, production
+    date and lot - the GTIN is matched against the product codes the shop
+    already uses (EAN-13/UPC-12/EAN-8 forms). Returns (product, gs1_info);
+    gs1_info is None for a plain barcode. gs1_info["expired"] is True when
+    the code's own expiry date has passed, so the till can warn."""
+    info = expiry_module.parse_gs1(text)
+    if info is None:
+        return get_product_by_code(conn, text), None
+    product = None
+    for cand in expiry_module.gtin_candidates(info["gtin"]):
+        product = get_product_by_code(conn, cand)
+        if product is not None:
+            break
+    info["expired"] = bool(info["expiry"] and info["expiry"] < datetime.now().date().isoformat())
+    return product, info
+
+
 def add_barcode(conn: sqlite3.Connection, product_id: int, barcode: str) -> None:
     """Give a product an extra barcode. Refuses a barcode that already
     belongs to any product (as its main code or an extra one)."""
@@ -233,6 +255,11 @@ def add_product(
     payment_method: str = "cash",
     cheque_number: str = "",
     cheque_date: str | None = None,
+    shelf_life_days: int | None = None,
+    mfg_date: str | None = None,
+    expiry_period_days: int | None = None,
+    lot_no: str | None = None,
+    expiry_source: str | None = None,
 ) -> int:
     """Register a brand-new product in the catalog.
 
@@ -283,6 +310,8 @@ def add_product(
         raise ValueError("Initial quantity cannot be negative")
     if expiry_date:
         datetime.strptime(expiry_date, "%Y-%m-%d")  # raises ValueError if malformed
+    if shelf_life_days is not None and int(shelf_life_days) <= 0:
+        raise ValueError("Shelf life must be more than zero days.")
     if payment_method not in ("cash", "cheque", "credit"):
         raise ValueError(f"Unknown payment method: {payment_method}")
     if initial_qty > 0 and payment_method != "cash" and supplier_id is None:
@@ -299,15 +328,26 @@ def add_product(
          1 if is_perishable else 0, 1 if is_staple else 0, 1 if child_target else 0),
     )
     product_id = cur.lastrowid
+    if shelf_life_days:
+        conn.execute("UPDATE products SET shelf_life_days=? WHERE id=?", (int(shelf_life_days), product_id))
 
     if initial_qty > 0:
+        product_row = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+        try:
+            expiry_date, exp_source = expiry_module.resolve(
+                conn, product_row, expiry_date=expiry_date, mfg_date=mfg_date,
+                period_days=expiry_period_days, source_hint=expiry_source)
+        except ValueError:
+            conn.rollback()   # don't leave a half-created product behind
+            raise
         payment_status = "credit" if payment_method == "credit" else "paid"
         batch_cur = conn.execute(
             """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
-               received_date,expiry_date,cost_price,supplier_id,payment_status)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               received_date,expiry_date,cost_price,supplier_id,payment_status,expiry_source,mfg_date,lot_no)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (product_id, f"OPENING-{datetime.now().date().isoformat()}", initial_qty, initial_qty,
-             datetime.now().date().isoformat(), expiry_date, cost_price, supplier_id, payment_status),
+             datetime.now().date().isoformat(), expiry_date, cost_price, supplier_id, payment_status,
+             exp_source, mfg_date or None, lot_no or None),
         )
         if supplier_id is not None and payment_method != "cash":
             suppliers_module.record_purchase_payment(
@@ -428,6 +468,10 @@ def receive_stock(
     cheque_date: str | None = None,
     reason: str = "receive",
     commit: bool = True,
+    mfg_date: str | None = None,
+    expiry_period_days: int | None = None,
+    lot_no: str | None = None,
+    expiry_source: str | None = None,
 ) -> int:
     """Add stock for a product that ALREADY exists in the catalog (a
     restock / GRN) - as opposed to add_product, which creates the catalog
@@ -455,8 +499,11 @@ def receive_stock(
         cost_price = product["cost_price"]
     if cost_price < 0:
         raise ValueError("Cost price cannot be negative")
-    if expiry_date:
-        datetime.strptime(expiry_date, "%Y-%m-%d")  # raises ValueError if malformed
+    # 3.2: every batch gets an expiry and a record of where it came from
+    # (expiry.py). Perishables without any date information are refused.
+    expiry_date, expiry_source = expiry_module.resolve(
+        conn, product, expiry_date=expiry_date, mfg_date=mfg_date, period_days=expiry_period_days,
+        source_hint=expiry_source)
     if payment_method not in ("cash", "cheque", "credit"):
         raise ValueError(f"Unknown payment method: {payment_method}")
     if payment_method != "cash" and supplier_id is None:
@@ -466,10 +513,11 @@ def receive_stock(
     payment_status = "credit" if payment_method == "credit" else "paid"
     cur = conn.execute(
         """INSERT INTO stock_batches (product_id,batch_no,qty_received,qty_remaining,
-           received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+           received_date,expiry_date,cost_price,supplier_id,payment_status,change_reason,change_ref,
+           expiry_source,mfg_date,lot_no)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (product_id, batch_no, qty, qty, datetime.now().date().isoformat(), expiry_date, cost_price,
-         supplier_id, payment_status, reason, batch_no),
+         supplier_id, payment_status, reason, batch_no, expiry_source, mfg_date or None, lot_no or None),
     )
     batch_id = cur.lastrowid
     if supplier_id is not None and payment_method != "cash":
@@ -501,10 +549,14 @@ def _next_invoice_no(conn: sqlite3.Connection) -> str:
 
 
 def _fifo_batches(conn: sqlite3.Connection, product_id: int) -> list[sqlite3.Row]:
+    """Batches to sell from: first-expiring first, but batches already past
+    their expiry come LAST (3.2) - the sale is booked against good stock, and
+    what is left in an expired batch is then real waste, which keeps the
+    expired-stock check and the waste data accurate."""
     return conn.execute(
         """SELECT * FROM stock_batches WHERE product_id=? AND qty_remaining>0
-           ORDER BY (expiry_date IS NULL), expiry_date, received_date""",
-        (product_id,),
+           ORDER BY (expiry_date IS NOT NULL AND expiry_date < ?), (expiry_date IS NULL), expiry_date, received_date""",
+        (product_id, datetime.now().date().isoformat()),
     ).fetchall()
 
 

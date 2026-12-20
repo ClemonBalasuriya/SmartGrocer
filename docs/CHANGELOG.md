@@ -1,5 +1,46 @@
 # Changelog
 
+## 3.2.0 (20 December 2026) - data for future research
+
+- **Expiry dates for every batch** (`expiry.py`): each batch now records where its expiry came from
+  (`expiry_source`): QR code, typed from the pack, manufacture date + shelf life, a period chosen at
+  receiving (3 days ... 3 years), the product's own shelf life, or a default guess by kind of item
+  (editable: Inventory → Shelf-life Defaults; anything else 1 year). **Perishable items must have a
+  real date, a manufacture date, a period or a product shelf life** - a guess is refused for them.
+  New product fields: shelf life (days); new batch fields: lot number, manufacture date on all paths.
+  Default guesses never trigger urgency discounts or near-expiry alerts.
+- **Ready for QR codes** (GS1 QR / DataMatrix / Digital Link): scanning one at receiving fills the
+  item, expiry, manufacture date and lot; at the till it finds the product by its usual barcode and
+  warns if the code says the item has expired.
+- **Sales sell good stock first**: batches already past expiry are used last, so what stays in them
+  is real waste.
+- **Waste, two ways**: staff write-offs stay the main record (`found_by = staff`); an automatic
+  expired-stock check lists every expired batch still in stock (`waste.py`). Staff take the items off
+  the shelf and press "Removed - write off" (`found_by = expiry_check`) or "Correct date" when the pack
+  shows a later one. Reminded at the first login of the day, on the till dashboard and in the owner
+  dashboard's alert bell. Batch outcome labels (sold out / wasted / ok / open) use the thesis rule.
+- **Out-of-stock days** (`intelligence/availability.py`): day-by-day stock from the ledger marks days
+  an item was out all day or ran out; lost-sales report. Forecasts can replace those days with usual
+  sales (`select_best_model(mask_unavailable=True)`, setting under Network → Research). **Off by
+  default, so the thesis results are reproduced exactly.**
+- **Offer tests with a control group** (`intelligence/experiments.py`): eligible customers are split
+  at random within each segment (seed stored); only the offer group gets the offer; results compare
+  units, spend and basket per customer with a permutation test. Before/during uplift for shop-wide
+  promotions and bundles (the real measurement of Objective 4's assumed uplift).
+- **Personal data requests** (PDPA No. 9 of 2022): export a customer's data (JSON), erase a customer's
+  details (sales kept without the name; refused while credit or voucher money is outstanding; Owner
+  only, new permission `customer.erase`), printable privacy notice.
+- **Research export** (`research_export.py`): anonymised copy + CSVs + data dictionary.
+- **Objective 2 on real batches** (`scripts/research/evaluate_objective2_real.py`): expiry-only vs
+  urgency score on real outcomes, AUC + paired permutation test; promotions.py formula unchanged.
+- **Offline field test kit** (`field_test.py`, `docs/FIELD_TEST_PROTOCOL.md`): offline sales,
+  sync delay, duplicates, missing sales and quantity/total reconciliation.
+- New reports: expired stock, waste and write-offs, batch outcomes, out-of-stock days, offer tests,
+  promotion uplift. Schema version 4 (additive only).
+- Input note on a research module: `promotions.compute_promotions` and its shelf-life average skip
+  batches whose expiry is only the default guess. The formula is unchanged and data without
+  `expiry_source` (the thesis data) gives identical results.
+
 ## 3.1.0 (20 December 2026) - the missing and partial parts
 
 - **Customer segments** (`intelligence/segments.py`): High value, Regular, New, Occasional, At

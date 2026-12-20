@@ -39,9 +39,11 @@ def _product(conn, product_id: int):
 
 
 def write_off(conn, product_id: int, qty: float, reason: str, *, note: str = "", staff_id: int | None = None,
-              batch_id: int | None = None) -> float:
+              batch_id: int | None = None, found_by: str = "staff") -> float:
     """Remove `qty` from stock as a loss. Returns the value lost at cost.
-    With batch_id, takes it from that batch only (e.g. one expired delivery)."""
+    With batch_id, takes it from that batch only (e.g. one expired delivery).
+    found_by: 'staff' (noticed and written off by staff - the main record)
+    or 'expiry_check' (removed from the automatic expired-stock list, 3.2)."""
     if reason not in WRITE_OFF_REASONS:
         raise ValueError(f"Reason must be one of: {', '.join(WRITE_OFF_REASONS)}")
     qty = m.qty(qty)
@@ -69,9 +71,9 @@ def write_off(conn, product_id: int, qty: float, reason: str, *, note: str = "",
             value = m.mul(take, b["cost_price"])
             lost.append(value)
             conn.execute(
-                """INSERT INTO waste_events (product_id, batch_id, qty_wasted, value_lost, waste_date, reason)
-                   VALUES (?,?,?,?,?,?)""",
-                (product_id, b["id"], take, value, date.today().isoformat(), reason),
+                """INSERT INTO waste_events (product_id, batch_id, qty_wasted, value_lost, waste_date, reason, found_by)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (product_id, b["id"], take, value, date.today().isoformat(), reason, found_by),
             )
             left = m.qty(left - take)
         conn.execute(

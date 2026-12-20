@@ -176,6 +176,47 @@ CREATE TABLE IF NOT EXISTS customer_prices (
     PRIMARY KEY (customer_id, product_id)
 );
 
+-- 3.2: starting guesses for shelf life by word in a product's category/name (expiry.py)
+CREATE TABLE IF NOT EXISTS shelf_life_defaults (
+    keyword     TEXT PRIMARY KEY,
+    days        INTEGER NOT NULL CHECK (days > 0),
+    sort_order  INTEGER NOT NULL DEFAULT 0
+);
+
+-- 3.2: personal-offer experiments with a control group (intelligence/experiments.py)
+CREATE TABLE IF NOT EXISTS offer_experiments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    starts_at      TEXT NOT NULL,
+    ends_at        TEXT NOT NULL,
+    control_share  REAL NOT NULL,
+    seed           INTEGER NOT NULL,
+    created_by     INTEGER REFERENCES staff(id),
+    note           TEXT
+);
+CREATE TABLE IF NOT EXISTS offer_assignments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    experiment_id  INTEGER NOT NULL REFERENCES offer_experiments(id),
+    customer_id    INTEGER NOT NULL REFERENCES customers(id),
+    grp            TEXT NOT NULL CHECK (grp IN ('offer','control')),
+    product_id     INTEGER NOT NULL REFERENCES products(id),
+    segment        TEXT,
+    percent        REAL,
+    rule_id        INTEGER REFERENCES promotion_rules(id),
+    UNIQUE (experiment_id, customer_id)
+);
+CREATE INDEX IF NOT EXISTS idx_offer_assign_exp ON offer_assignments(experiment_id, grp);
+
+-- 3.2: record of customer data erased on request (PDPA) - no personal data kept here
+CREATE TABLE IF NOT EXISTS customer_erasures (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id  INTEGER NOT NULL,
+    erased_at    TEXT NOT NULL,
+    staff_id     INTEGER REFERENCES staff(id),
+    reason       TEXT
+);
+
 -- Phase 9: hardware / deployment settings, one row per key
 CREATE TABLE IF NOT EXISTS app_settings (
     key    TEXT PRIMARY KEY,
@@ -211,6 +252,11 @@ COLUMNS = [
     # Phase 5
     ("purchases", "po_id", "INTEGER"),
     ("shop_settings", "purchase_approval_over", "REAL NOT NULL DEFAULT 0"),
+    # 3.2: expiry handling
+    ("products", "shelf_life_days", "INTEGER"),
+    ("stock_batches", "expiry_source", "TEXT"),
+    ("stock_batches", "lot_no", "TEXT"),
+    ("waste_events", "found_by", "TEXT"),       # 'staff' (write-off) or 'expiry_check' (3.2)
     # Phase 6
     ("customers", "category", "TEXT"),
     ("customers", "member_code", "TEXT"),
@@ -260,8 +306,9 @@ def apply(conn: sqlite3.Connection) -> None:
         conn.executemany(
             "INSERT INTO loyalty_tiers (name, min_spend_12m, points_multiplier, birthday_points, sort_order) "
             "VALUES (?,?,?,?,?)", DEFAULT_TIERS)
-    from . import permissions
+    from . import expiry, permissions
     permissions.seed_role_permissions(conn)
+    expiry.seed_defaults(conn)
     conn.commit()
 
 

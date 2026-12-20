@@ -57,7 +57,7 @@ def dashboard_kpis(conn: sqlite3.Connection, as_of: date | None = None) -> dict:
 
     expiring_7d = conn.execute(
         """SELECT COUNT(*) c FROM stock_batches
-           WHERE qty_remaining>0 AND expiry_date IS NOT NULL AND expiry_date <= ?""",
+           WHERE qty_remaining>0 AND expiry_date IS NOT NULL AND expiry_date <= ? AND COALESCE(expiry_source,'') <> 'default'""",
         (seven_days_out,),
     ).fetchone()["c"]
 

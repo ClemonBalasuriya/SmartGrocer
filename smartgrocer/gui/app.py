@@ -443,6 +443,7 @@ class SmartGrocerApp(ctk.CTk):
             self.refresh_day_status()
             self.refresh_current_frame()
             dialog.destroy()
+            self.after(400, self._expired_stock_reminder)
             if staff_module.needs_pin_change(self.conn, row["id"]):
                 messagebox.showinfo(
                     "Please choose a new PIN",
@@ -467,6 +468,29 @@ class SmartGrocerApp(ctk.CTk):
         ).pack(pady=(6, 0))
 
         dialog.after(150, pin_entry.focus_set)
+
+    def _expired_stock_reminder(self):
+        """3.2: once a day per till, at the first login, say which expired
+        stock is still in the shop so it is physically taken off the shelf."""
+        from datetime import date as _date
+        from .. import waste
+        if getattr(self, "_expired_reminder_day", None) == _date.today():
+            return
+        self._expired_reminder_day = _date.today()
+        try:
+            s = waste.summary(self.conn)
+        except Exception:  # noqa: BLE001 - a reminder must never block logging in
+            return
+        if not s["count"]:
+            return
+        names = ", ".join(sorted({i["name_en"] for i in waste.expired_stock(self.conn)})[:6])
+        if messagebox.askyesno(
+                "Expired stock on the shelf",
+                f"{s['count']} expired batch(es) are still in stock (LKR {s['value']:,.0f} at cost):\n{names}\n\n"
+                "Please take them off the shelf. Open the Expired Stock list now?"):
+            inv = self.frames.get("inventory")
+            if inv is not None:
+                screens.open_expired_stock_dialog(inv)
 
     def open_forgot_pin_dialog(self, preselected_name: str = ""):
         dialog = ctk.CTkToplevel(self)

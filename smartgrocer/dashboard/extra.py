@@ -20,6 +20,11 @@ def alerts(conn) -> list[dict]:
         low = kpis.low_stock(conn, 500)
         if low:
             add("warn", f"{len(low)} item(s) below reorder level", "/stock")
+        from .. import waste   # 3.2: expired stock still on the shelf
+        gone = waste.summary(conn)
+        if gone["count"]:
+            add("bad", f"{gone['count']} expired batch(es) still in stock (LKR {gone['value']:,.0f}) - remove from shelf",
+                "/stock")
         exp = kpis.expiring(conn, 7)
         if exp:
             add("bad", f"{len(exp)} batch(es) expire within 7 days", "/stock")
