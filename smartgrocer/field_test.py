@@ -5,7 +5,7 @@ but the thesis needs evidence from the real shop: a Cashier Till that
 loses its network during trading, keeps selling, and reconciles when the
 network returns. The physical part (unplugging the cable / turning off
 the Wi-Fi during real sales) must be done at the shop - see
-docs/FIELD_TEST_PROTOCOL.md. This module produces the measurements.
+the field-test protocol (kept with the research documents). This module produces the measurements.
 
 Inputs: the Cashier Till's offline mirror database (offline_mirror_*.db,
 holding _offline_outbox) and the Main Till's database.

@@ -347,8 +347,7 @@ def test_research_export_removes_personal_details(tmp_path):
 
 
 def test_objective2_real_evaluation_runs_on_recorded_batches():
-    sys.path.insert(0, str(ROOT / "scripts" / "research"))
-    import evaluate_objective2_real as ev
+    from smartgrocer.intelligence import research_eval as ev
     assert ev.auc([0.1, 0.4, 0.35, 0.8], [0, 0, 1, 1]) == 0.75
     conn, path = _empty_db()
     milk = _plain(conn, "M1", "Milk", "Dairy", perishable=True)

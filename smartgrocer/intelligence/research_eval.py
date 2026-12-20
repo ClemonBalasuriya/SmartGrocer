@@ -1,6 +1,6 @@
 """Objective 2 on REAL shop batches (3.2; moved into the package in 3.8 so the
-till can run it automatically - scripts/research/evaluate_objective2_real.py
-is now a thin command-line wrapper).
+till can run it automatically. The command-line research script is kept with
+the research documents, outside the software folder, since 3.9).
 
 Method 1 = expiry only (Se); Method 2 = urgency score U = 0.5*Se + 0.3*Sv +
 0.2*Sm computed exactly as promotions.compute_promotions does, as it would

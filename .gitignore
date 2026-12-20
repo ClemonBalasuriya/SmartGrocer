@@ -16,7 +16,7 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Packaging output (see README "Packaging as a standalone Windows .exe")
+# Packaging output (see docs/DEVELOPER_GUIDE.md, "Building the Windows installer")
 build/
 dist/
 *.spec

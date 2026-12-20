@@ -31,7 +31,7 @@ Design, and its deliberate limits:
   invoices/reports data; a cashier can still sell (and see stock update
   from their own offline sales) but can't, say, reprint a receipt from
   before the outage until back online. That's a deliberate scope limit,
-  not an oversight - see README.
+  not an oversight - see docs/history/README_before_3.9.md.
 - Every write made while offline is queued in `_offline_outbox`, grouped by
   the same commit() boundaries the rest of the codebase already uses (e.g.
   pos.create_invoice does several execute()/executemany() calls then ONE

@@ -427,7 +427,7 @@ def open_printer_settings_dialog(parent) -> None:
 
 def open_field_test_report(screen) -> None:
     """3.2 (Objective 6b): measurements for the offline field test - see
-    docs/FIELD_TEST_PROTOCOL.md for how to run the test at the shop."""
+    the field-test protocol in the research documents for how to run the test at the shop."""
     from ... import field_test, offline_sync
     mirror = offline_sync.mirror_db_path(screen.app.db_path)
     if not mirror.exists():

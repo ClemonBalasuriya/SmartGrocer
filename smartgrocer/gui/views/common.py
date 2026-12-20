@@ -308,7 +308,7 @@ class SearchableDropdown(ctk.CTkButton):
         # version also drew a second, plain "x" as ordinary app content
         # right here, which just meant two close buttons doing the same
         # thing side by side; removing Windows' native one instead was
-        # tried and reverted (see README), since reaching past Tk into the
+        # tried and reverted (see docs/history/README_before_3.9.md), since reaching past Tk into the
         # raw Win32 API for that risked corrupting how the popup itself
         # rendered - so this one was the one to drop instead.
         ctk.CTkLabel(popup, text=self._label, font=ctk.CTkFont(size=13, weight="bold"),

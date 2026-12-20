@@ -148,7 +148,7 @@ def objective6b(conn) -> dict:
     saved = _setting(conn, FIELD_TEST_KEY)
     if not saved:
         return {"objective": "6b - Offline field test", "status": "pending",
-                "summary": "Not run yet.", "needs": "Run the field test at the shop (docs/FIELD_TEST_PROTOCOL.md), "
+                "summary": "Not run yet.", "needs": "Run the field test at the shop (three planned network outages, 10+ offline sales), "
                                                     "then Network -> Offline Field Test Report saves the result here."}
     r = json.loads(saved)
     return {"objective": "6b - Offline field test", "status": "result" if r.get("passed") else "failed - see detail",

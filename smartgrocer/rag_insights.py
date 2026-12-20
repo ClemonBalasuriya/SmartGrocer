@@ -19,7 +19,7 @@ retrieved - NOT a call to an external large language model. This is a
 genuine, citable scope trade-off (see Brown/Roman/Devereux's RAG survey,
 Group J): it needs no API key, billing account, or internet connection to
 work at all, which keeps it consistent with Objective 6's other half (the
-POS staying usable offline). README "Extending" notes exactly where a
+POS staying usable offline). docs/history/README_before_3.9.md ("Extending") notes exactly where a
 real LLM call could be substituted for just the generation step later
 (the retrieval step - the actual "what's relevant right now" logic -
 would not need to change).

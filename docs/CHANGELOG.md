@@ -24,6 +24,13 @@ something the shop actually uses, and that the code cannot drift away from the t
   slow mover with stock gets *bundle* (real fast-moving partner, suggested price, one-click offer),
   *markdown* (expires within 14 days) or *hold* (no partner - no discount, because discounts raised revenue
   but not profit, p = 0.3721). Products with no stock are skipped. Shop copy: 10 bundles, 1 markdown, 3 hold.
+- **Software folder cleaned and documented**: new `README.md`, `docs/DEVELOPER_GUIDE.md` (setup,
+  code layout, rules, tests, releases, installer, local cloud), `docs/HOSTING_GUIDE.md` (shop
+  installation, tills, dashboard, backups, and the cloud server - replaces `CLOUD_GUIDE.md`),
+  `docs/UPGRADE_GUIDE.md` (current), `docs/SOFTWARE_DESCRIPTION.md` (full description, updated to
+  3.9). Older guides and the previous README moved to `docs/history/`. Research documents
+  (`RESEARCH_DATA.md`, `FIELD_TEST_PROTOCOL.md`, `scripts/research/`) moved out of the software
+  folder to the research folder; the Objective 2 test now uses `intelligence.research_eval`.
 - New permission checks use the existing "promotion.manage". Tests: `tests/test_findings_3_9.py`; 396 passed.
 
 ## 3.8.0 (20 December 2026) - research objectives evaluated automatically from live sales
