@@ -69,6 +69,8 @@ def cloud(tmp_path, monkeypatch):
     monkeypatch.setenv("SG_PUBLIC_URL", "http://127.0.0.1")
     monkeypatch.setenv("PAYHERE_MERCHANT_ID", "1211149")
     monkeypatch.setenv("PAYHERE_MERCHANT_SECRET", "test-secret")
+    # Simulated tills share a URL here, unlike real tills on separate PCs.
+    monkeypatch.setattr(cloud_sync, "_keyring", lambda: None)
     from smartgrocer_cloud import app as cloud_app
     monkeypatch.setattr(cloud_app, "DATA_DIR", str(tmp_path / "cloud"))
     cloud_app._state.clear()
